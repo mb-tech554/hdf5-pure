@@ -92,6 +92,7 @@ mod legacy_compound;
 mod libver_bounds;
 mod link_creation_order;
 mod link_phase_change;
+mod links;
 mod lzf_roundtrip;
 mod metadata_owners;
 mod modern;

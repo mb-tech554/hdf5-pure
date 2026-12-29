@@ -22,6 +22,7 @@ use hdf5_pure_format::__private::SymbolTableNodeLocator;
 
 use crate::address::AddressMap;
 use crate::btree_v1::{self, SymbolTableTree};
+use crate::group::v2::GroupLink;
 use crate::object_path::LinkName;
 use crate::view::{PhysicalBytes, PhysicalView, RangeReader};
 
@@ -93,6 +94,47 @@ pub fn resolve_v1_group_entries(
         Ok(())
     })
     .map(|()| entries)
+}
+
+/// Returns every link of the version 1 group `sym_table_msg` describes, in symbol table order.
+///
+/// Reads the group as [`resolve_v1_group_entries_from_bytes`] does, and reports a soft link with
+/// its path. No link has a creation index.
+///
+/// # Errors
+///
+/// Returns the errors of [`resolve_v1_group_entries_from_bytes`].
+pub fn list_v1_group_links_from_bytes(
+    physical: PhysicalBytes<'_>,
+    sym_table_msg: &SymbolTableMessage,
+    widths: FormatWidths,
+    group_leaf_node_k: Option<NonZeroU16>,
+) -> Result<Vec<GroupLink>, FormatError> {
+    let mut links = Vec::new();
+    visit_v1_group_links_from_bytes(physical, sym_table_msg, widths, group_leaf_node_k, |link| {
+        links.push(link.to_group_link()?);
+        Ok(())
+    })
+    .map(|()| links)
+}
+
+/// Returns every link of the version 1 group `sym_table_msg` describes, read from `source`.
+///
+/// # Errors
+///
+/// Returns the errors of [`list_v1_group_links_from_bytes`], and the error `source` reports for a
+/// structure it cannot read.
+pub fn list_v1_group_links(
+    source: PhysicalView<impl ReadAt<PhysicalAddress> + Copy>,
+    sym_table_msg: &SymbolTableMessage,
+    group_leaf_node_k: Option<NonZeroU16>,
+) -> Result<Vec<GroupLink>, FormatError> {
+    let mut links = Vec::new();
+    visit_v1_group_links(source, sym_table_msg, group_leaf_node_k, |link| {
+        links.push(link.to_group_link()?);
+        Ok(())
+    })
+    .map(|()| links)
 }
 
 /// Returns one link per entry of the version 1 group `sym_table_msg` describes, hard or soft.
@@ -619,6 +661,19 @@ impl<'a> LinkRef<'a> {
                 value.path()?;
                 None
             }
+        })
+    }
+
+    /// Returns the link with its target copied.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`SoftValue::path`] for a symbolic link.
+    fn to_group_link(self) -> Result<GroupLink, FormatError> {
+        Ok(GroupLink {
+            name: String::from(self.name),
+            target: self.target.to_link_target()?.into(),
+            creation_order: None,
         })
     }
 

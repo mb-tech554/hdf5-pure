@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use hdf5_pure::{Datatype, DatatypeByteOrder, FixedPointType};
+use hdf5_pure::{Datatype, DatatypeByteOrder, FixedPointType, LinkKind};
 use libhdf5::GroupStorageType;
 use rstest::rstest;
 use test_util_hdf5::native::{file, user_defined_link};
@@ -79,6 +79,15 @@ fn native_groups_with_user_defined_links_list_and_resolve_siblings(
     );
 
     assert_eq!(root.named_datatypes().unwrap(), vec!["int_type"]);
+
+    let custom: Vec<LinkKind> = root
+        .links()
+        .unwrap()
+        .iter()
+        .filter(|link| link.name() == "custom")
+        .map(|link| link.kind().clone())
+        .collect();
+    assert_eq!(custom, [LinkKind::UserDefined { class: 255 }]);
 
     assert_eq!(
         root.group("sub_00").unwrap().datasets().unwrap(),

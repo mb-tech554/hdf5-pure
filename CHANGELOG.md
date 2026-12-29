@@ -198,6 +198,9 @@ This is the first release in a long time to focus on API ergonomics and durabili
   decoding sibling attributes. Value decoding returns `Error::AttributeDatatypeUnsupported` for
   datatypes without an `AttrValue` representation
   ([#1592](https://github.com/hdf5-pure/hdf5-pure/pull/1592)).
+- `Group::links` lists every link in a group with its name, its `LinkKind`, and its creation index,
+  including the soft, external, and user-defined links the other listings skip
+  ([#1507](https://github.com/hdf5-pure/hdf5-pure/issues/1507)).
 - `ChunkCacheConfig::is_enabled` reports whether decompressed chunk or chunk-index caching is
   enabled ([#1573](https://github.com/hdf5-pure/hdf5-pure/pull/1573)).
 - `MetadataCacheConfig::with_max_bytes` sets the total metadata-cache byte budget while clamping

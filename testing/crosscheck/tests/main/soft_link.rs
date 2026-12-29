@@ -2,10 +2,14 @@
 
 use std::path::Path;
 
+#[cfg(feature = "__libhdf5-1.10")]
+use hdf5_pure::LinkKind;
 use hdf5_pure::{Error, File, FormatError};
 use libhdf5::{MajorErrorCode, MinorErrorCode};
 use rstest::rstest;
 use test_util_hdf5::native::soft_link::GroupFormat;
+#[cfg(feature = "__libhdf5-1.10")]
+use test_util_hdf5::native::soft_link::{NativeLink, native_links};
 use test_util_hdf5::session;
 
 #[rstest]
@@ -272,6 +276,57 @@ fn external_links_are_distinct_from_missing_names(
             object_path: "/value".into(),
         }
     );
+}
+
+#[cfg(feature = "__libhdf5-1.10")]
+#[rstest]
+#[case::root("/")]
+#[case::soft_and_external("links")]
+#[case::cycles("cycles")]
+#[case::special_targets("paths")]
+fn links_match_libhdf5(
+    #[values(GroupFormat::Compact, GroupFormat::Dense, GroupFormat::SymbolTable)]
+    format: GroupFormat,
+    #[values(Backend::Buffered, Backend::Streaming, Backend::Edit)] backend: Backend,
+    #[case] group: &str,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links.h5");
+    format.generate(&path);
+    let reference = libhdf5::File::open(&path).unwrap();
+    let mut expected: Vec<(String, LinkKind)> = native_links(&reference, group)
+        .into_iter()
+        .map(|(name, link)| {
+            let kind = match link {
+                NativeLink::Hard { .. } => LinkKind::Hard,
+                NativeLink::Soft { target } => LinkKind::Soft {
+                    target_path: target,
+                },
+                NativeLink::External {
+                    filename,
+                    object_path,
+                } => LinkKind::External {
+                    filename,
+                    object_path,
+                },
+            };
+            (name, kind)
+        })
+        .collect();
+    drop(reference);
+
+    let file = backend.open(&path);
+    let mut links: Vec<(String, LinkKind)> = file
+        .group(group)
+        .unwrap()
+        .links()
+        .unwrap()
+        .iter()
+        .map(|link| (link.name().to_owned(), link.kind().clone()))
+        .collect();
+    expected.sort_by(|(left, _), (right, _)| left.cmp(right));
+    links.sort_by(|(left, _), (right, _)| left.cmp(right));
+    assert_eq!(links, expected);
 }
 
 #[derive(Clone, Copy, Debug)]

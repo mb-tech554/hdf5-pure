@@ -27,9 +27,10 @@ The tables cover file-format compatibility and HDF5 behavior. Unlisted features 
 
 | Link | Resolve | Detail |
 |---|:---:|---|
-| Hard link | ✅ | |
-| Soft link | ✅ | |
-| External link | ❌ | |
+| Hard link | ✅ | Listed by `Group::links`. |
+| Soft link | ✅ | Listed by `Group::links`. |
+| External link | ❌ | Listed by `Group::links`. |
+| User-defined link | ❌ | Listed by `Group::links`. |
 
 ### Object copying
 

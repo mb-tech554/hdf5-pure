@@ -1,4 +1,4 @@
-use hdf5_pure::{Datatype, Error, File, FormatError, RepackOptions};
+use hdf5_pure::{Datatype, Error, File, FormatError, LinkKind, RepackOptions};
 use rstest::rstest;
 use test_util::btree::v2 as btree_v2;
 use test_util::bytes;
@@ -91,6 +91,74 @@ fn group_listings_skip_soft_and_external_links(
 }
 
 #[rstest]
+#[case::soft(
+    SymbolicLink::soft("extra", "../missing").build(),
+    LinkKind::Soft { target_path: "../missing".into() },
+)]
+#[case::external(
+    SymbolicLink::external("extra", "other.h5", "/ds").build(),
+    LinkKind::External { filename: "other.h5".into(), object_path: "/ds".into() },
+)]
+#[case::user_defined_minimum(
+    UserDefinedLink::new(b"extra", 65, b"").unwrap().build(),
+    LinkKind::UserDefined { class: 65 },
+)]
+#[case::user_defined_maximum(
+    UserDefinedLink::new(b"extra", 255, b"\x00\xff").unwrap().build(),
+    LinkKind::UserDefined { class: 255 },
+)]
+fn links_report_every_kind_beside_hard_links(
+    #[case] link: Vec<u8>,
+    #[case] expected: LinkKind,
+    #[values(false, true)] dense: bool,
+    #[values(ReadBackend::Bytes, ReadBackend::Streaming)] backend: ReadBackend,
+) {
+    let image = build_group_with_extra_link("extra", &link, dense);
+    let file = backend.open_image(image).unwrap();
+
+    let mut links: Vec<(String, LinkKind)> = file
+        .root()
+        .links()
+        .unwrap()
+        .iter()
+        .map(|link| (link.name().to_owned(), link.kind().clone()))
+        .collect();
+    links.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    assert_eq!(
+        links,
+        [
+            ("ds".to_owned(), LinkKind::Hard),
+            ("dt".to_owned(), LinkKind::Hard),
+            ("extra".to_owned(), expected),
+            ("sub".to_owned(), LinkKind::Hard),
+        ]
+    );
+    file.close().unwrap();
+}
+
+#[rstest]
+fn links_reject_a_soft_target_that_is_not_utf8(
+    #[values(false, true)] dense: bool,
+    #[values(ReadBackend::Bytes, ReadBackend::Streaming)] backend: ReadBackend,
+) {
+    let mut link = SymbolicLink::soft("bad", "/x").build();
+    *link.last_mut().unwrap() = 0xff;
+    let image = build_group_with_extra_link("bad", &link, dense);
+    let file = backend.open_image(image).unwrap();
+
+    let err = file.root().links().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Format(FormatError::InvalidSoftLinkEncoding { .. })
+        ),
+        "{err:?}"
+    );
+    file.close().unwrap();
+}
+
+#[rstest]
 #[case::minimum_reserved(2)]
 #[case::maximum_reserved(63)]
 fn group_listings_and_lookups_reject_reserved_link_classes(
@@ -104,6 +172,7 @@ fn group_listings_and_lookups_reject_reserved_link_classes(
     let file = backend.open_image(image).unwrap();
     let root = file.root();
 
+    assert_invalid_link_type(&root.links().unwrap_err(), kind);
     assert_invalid_link_type(&root.groups().unwrap_err(), kind);
     assert_invalid_link_type(&root.datasets().unwrap_err(), kind);
     assert_invalid_link_type(&root.named_datatypes().unwrap_err(), kind);

@@ -11,6 +11,8 @@ pub use self::read::SymbolTableEntryLocation;
 pub use self::read::find_link;
 pub use self::read::find_link_from_bytes;
 pub use self::read::group_leaf_node_k;
+pub use self::read::list_v1_group_links;
+pub use self::read::list_v1_group_links_from_bytes;
 pub use self::read::locate_v1_group_entry;
 pub use self::read::locate_v1_group_entry_from_bytes;
 pub use self::read::resolve_v1_group_entries;

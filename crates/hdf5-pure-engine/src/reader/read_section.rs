@@ -273,6 +273,25 @@ impl<'a> ReadSection<'a> {
         }
     }
 
+    /// Returns every link in the group `header` describes, in storage order.
+    pub(super) fn group_links(
+        &self,
+        header: &ObjectHeader,
+    ) -> Result<Vec<group_v2::GroupLink>, FormatError> {
+        let k = group_v1::group_leaf_node_k(self.superblock);
+        let physical = self.source.physical_view();
+        match physical.resident() {
+            Some(bytes) => group_v2::resolve_group_links_from_bytes(
+                bytes,
+                self.access_mode,
+                header,
+                self.format_widths(),
+                k,
+            ),
+            None => group_v2::resolve_group_links(physical, self.access_mode, header, k),
+        }
+    }
+
     /// Reads the attribute of `header` named `attr_name` from compact or dense storage.
     pub(super) fn find_attribute(
         &self,

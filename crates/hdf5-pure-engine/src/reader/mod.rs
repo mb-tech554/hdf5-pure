@@ -129,6 +129,9 @@ use crate::layout_info::{
     Chunk, ChunkExt as _, ChunkIndex, ChunkIndexExt as _, ContiguousStorage, Filter, Layout,
 };
 use crate::libver::LibVer;
+use crate::link::Link;
+#[cfg(doc)]
+use crate::link::LinkKind;
 use crate::link_phase_change::LinkPhaseChangeExt as _;
 use crate::object_path::{LinkName, LinkNameBuf, ObjectPath, ObjectPathBuf};
 #[cfg(not(feature = "std"))]
@@ -3843,6 +3846,59 @@ impl Group {
         })
     }
 
+    /// Returns every link in this group, with its name and its [`LinkKind`].
+    ///
+    /// Reports the soft, external, and user-defined links that [`datasets`](Self::datasets),
+    /// [`groups`](Self::groups), and [`named_datatypes`](Self::named_datatypes) skip. Follows no
+    /// link and reads no object header but the group's own, so a hard link does not say whether it
+    /// refers to a dataset, a group, or a committed datatype.
+    ///
+    /// Links arrive in the order the group stores them. Sort by [`Link::creation_order`] for
+    /// creation order in a group that tracks it. Each object this session has staged and not yet
+    /// committed follows as a [`LinkKind::Hard`] link, and a staged replacement takes the place of
+    /// the stored link of that name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CreationDiscarded`] if this handle's staged creation was discarded,
+    /// [`Error::StaleHandle`] if this handle was reached by object reference and invalidated, or
+    /// [`Error::Format`] if this group's links cannot be parsed, with
+    /// [`FormatError::InvalidSoftLinkEncoding`] for a soft target that is not UTF-8.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use hdf5_pure_engine::{File, FileBuilder, LinkKind};
+    ///
+    /// let mut builder = FileBuilder::new();
+    /// builder.create_dataset("signal").with_data(&[1.0, 2.0]);
+    /// let file = File::from_bytes(builder.finish()?)?;
+    /// let links = file.root().links()?;
+    /// assert_eq!(links.len(), 1);
+    /// assert_eq!(links[0].name(), "signal");
+    /// assert_eq!(links[0].kind(), &LinkKind::Hard);
+    /// # Ok::<(), hdf5_pure_engine::Error>(())
+    /// ```
+    pub fn links(&self) -> Result<Vec<Link>, Error> {
+        self.file.try_with_read_section(|section| {
+            let (address, mut links) = match self.header_with_address_in(section) {
+                Ok((address, header)) => (Some(address), section.group_links(&header)?),
+                Err(Error::NotCommitted(_)) => (None, Vec::new()),
+                Err(error) => return Err(error),
+            };
+            let mut staged = self.staged_children_in(section, address);
+            links.retain(|link| !superseded(&staged, &link.name));
+            staged.retain(|child| {
+                child.replaces_link || !links.iter().any(|link| link.name == child.name)
+            });
+            Ok(links
+                .into_iter()
+                .map(Link::from)
+                .chain(staged.into_iter().map(|child| Link::staged(child.name)))
+                .collect())
+        })
+    }
+
     /// List the names of datasets in this group.
     ///
     /// Lists hard-linked datasets and skips soft, external, and user-defined links.
@@ -4962,11 +5018,7 @@ impl Group {
             Err(Error::NotCommitted(_)) => (None, Vec::new()),
             Err(error) => return Err(error),
         };
-        let staged = match (&self.path, group_address) {
-            (Some(path), _) => section.staged_children(path),
-            (None, Some(address)) => section.staged_children_at(address),
-            (None, None) => Vec::new(),
-        };
+        let staged = self.staged_children_in(section, group_address);
         entries.retain(|entry| !superseded(&staged, &entry.name));
         let staged = match staged_kind {
             Some(kind) => staged_members(staged, kind, &entries),
@@ -4978,6 +5030,19 @@ impl Group {
             entries,
             staged,
         })
+    }
+
+    /// Returns the children this session has staged in the group stored at `group_address`.
+    fn staged_children_in(
+        &self,
+        section: &ReadSection<'_>,
+        group_address: Option<u64>,
+    ) -> StagedChildren {
+        match (&self.path, group_address) {
+            (Some(path), _) => section.staged_children(path),
+            (None, Some(address)) => section.staged_children_at(address),
+            (None, None) => Vec::new(),
+        }
     }
 }
 
