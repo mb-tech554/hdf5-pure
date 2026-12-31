@@ -20,6 +20,10 @@ under Cargo's pre-1.0 conventions: a `0.x.0` bump may be breaking, `0.x.y` is no
 - Fixed `File::dataset` and related path-taking operations accepting object paths that contain
   NUL bytes. These operations reject NUL-byte components with `FormatError::InvalidLinkName`
   ([#1808](https://github.com/hdf5-pure/hdf5-pure/pull/1808)).
+- Fixed `Group::datasets`, `Dataset::attrs`, and related lookups returning damaged names and values
+  from dense links, dense attributes, and shared messages in a file open for reading. A heap block
+  whose checksum does not match now returns `FormatError::ChecksumMismatch`, as it does in a file
+  open for editing.
 
 ### Performance
 
