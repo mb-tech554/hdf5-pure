@@ -1,10 +1,13 @@
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::num::NonZeroU16;
 
+use hdf5_pure_core::__private as core_private;
 use hdf5_pure_core::__private::{FileRange, FileRegion, ReadAt};
 use hdf5_pure_core::{
-    CharacterSet, FormatError, OffsetWidth, PhysicalAddress, RelativeAddress, Superblock,
+    CharacterSet, FormatError, Link, LinkTarget as CoreLinkTarget, OffsetWidth, PhysicalAddress,
+    RelativeAddress, Superblock,
 };
 use hdf5_pure_format::__private::FormatWidths;
 use hdf5_pure_format::__private::LinkStorageError;
@@ -22,8 +25,7 @@ use hdf5_pure_format::__private::SymbolTableNodeLocator;
 
 use crate::address::AddressMap;
 use crate::btree_v1::{self, SymbolTableTree};
-use crate::group::v2::GroupLink;
-use crate::object_path::LinkName;
+use crate::object_path::PathComponent;
 use crate::view::{PhysicalBytes, PhysicalView, RangeReader};
 
 /// A resolved group entry (child name + object header address).
@@ -96,47 +98,6 @@ pub fn resolve_v1_group_entries(
     .map(|()| entries)
 }
 
-/// Returns every link of the version 1 group `sym_table_msg` describes, in symbol table order.
-///
-/// Reads the group as [`resolve_v1_group_entries_from_bytes`] does, and reports a soft link with
-/// its path. No link has a creation index.
-///
-/// # Errors
-///
-/// Returns the errors of [`resolve_v1_group_entries_from_bytes`].
-pub fn list_v1_group_links_from_bytes(
-    physical: PhysicalBytes<'_>,
-    sym_table_msg: &SymbolTableMessage,
-    widths: FormatWidths,
-    group_leaf_node_k: Option<NonZeroU16>,
-) -> Result<Vec<GroupLink>, FormatError> {
-    let mut links = Vec::new();
-    visit_v1_group_links_from_bytes(physical, sym_table_msg, widths, group_leaf_node_k, |link| {
-        links.push(link.to_group_link()?);
-        Ok(())
-    })
-    .map(|()| links)
-}
-
-/// Returns every link of the version 1 group `sym_table_msg` describes, read from `source`.
-///
-/// # Errors
-///
-/// Returns the errors of [`list_v1_group_links_from_bytes`], and the error `source` reports for a
-/// structure it cannot read.
-pub fn list_v1_group_links(
-    source: PhysicalView<impl ReadAt<PhysicalAddress> + Copy>,
-    sym_table_msg: &SymbolTableMessage,
-    group_leaf_node_k: Option<NonZeroU16>,
-) -> Result<Vec<GroupLink>, FormatError> {
-    let mut links = Vec::new();
-    visit_v1_group_links(source, sym_table_msg, group_leaf_node_k, |link| {
-        links.push(link.to_group_link()?);
-        Ok(())
-    })
-    .map(|()| links)
-}
-
 /// Returns one link per entry of the version 1 group `sym_table_msg` describes, hard or soft.
 ///
 /// Reads the group through `visit_v1_group_links_from_bytes` using the address map in `physical`.
@@ -188,54 +149,145 @@ pub fn resolve_v1_group_links(
 
 /// Returns the target of the version 1 group link named `name`, or [`None`] if absent.
 ///
-/// Reads the group using the address map in `physical`. Parses every entry's name and
-/// cache type, and parses a symbolic target only for the first matching link.
+/// Reads the local heap, descends the group's version 1 B-tree using the address map in
+/// `physical`, and searches the matching symbol table node by raw name bytes using binary
+/// search. Parses the matching entry's cache type and, for a symbolic link, its target path.
 ///
 /// # Errors
 ///
-/// Returns the errors of `visit_v1_group_links_from_bytes` and, for a matching symbolic link, of
-/// `SoftValue::path`.
+/// Returns [`FormatError::InvalidSymbolTableCacheType`] if the matching entry's cache type is not
+/// 0, 1, or 2. Returns errors from address resolution, local-heap parsing, B-tree traversal,
+/// symbol-table-node parsing, and, for a matching symbolic link, target-path decoding.
 pub fn find_link_from_bytes(
     physical: PhysicalBytes<'_>,
     sym_table_msg: &SymbolTableMessage,
     widths: FormatWidths,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<LinkTarget>, FormatError> {
-    let mut found = None;
-    visit_v1_group_links_from_bytes(physical, sym_table_msg, widths, group_leaf_node_k, |link| {
-        if found.is_none() && link.name == name.as_str() {
-            found = Some(link.target.to_link_target()?);
-        }
-        Ok(())
-    })
-    .map(|()| found)
+    let target = name.as_str().as_bytes();
+    find_entry(
+        physical.bytes(),
+        sym_table_msg,
+        widths,
+        physical.address_map(),
+        group_leaf_node_k,
+        |names| {
+            btree_v1::find_symbol_table_node(
+                physical,
+                sym_table_msg.btree_address,
+                widths,
+                names,
+                target,
+            )
+        },
+        target,
+        |names, entry| TargetRef::parse(names, entry)?.to_link_target(),
+    )
 }
 
-/// Returns the target of the version 1 group link named `name` through `source`.
+/// Returns the target of the version 1 group link named `name` through `source`, or [`None`] if
+/// absent.
 ///
-/// Returns [`None`] if the link is absent. Reads the group using the view's captured address map.
-/// Parses every entry's name and cache type, and parses a symbolic target only for the first
-/// matching link.
+/// Reads the local heap, descends the group's version 1 B-tree using the view's captured address
+/// map, and searches the matching symbol table node by raw name bytes using binary search. Parses
+/// the matching entry's cache type and, for a symbolic link, its target path.
 ///
 /// # Errors
 ///
-/// Returns the errors of `visit_v1_group_links` and, for a matching symbolic link,
-/// of `SoftValue::path`.
+/// Returns the errors of [`find_link_from_bytes`], and the error `source` reports for a structure
+/// it cannot read.
 pub fn find_link(
     source: PhysicalView<impl ReadAt<PhysicalAddress> + Copy>,
     sym_table_msg: &SymbolTableMessage,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<LinkTarget>, FormatError> {
-    let mut found = None;
-    visit_v1_group_links(source, sym_table_msg, group_leaf_node_k, |link| {
-        if found.is_none() && link.name == name.as_str() {
-            found = Some(link.target.to_link_target()?);
-        }
-        Ok(())
-    })
-    .map(|()| found)
+    let widths = source.widths();
+    let target = name.as_str().as_bytes();
+    find_entry(
+        &source,
+        sym_table_msg,
+        widths,
+        source.address_map(),
+        group_leaf_node_k,
+        |names| {
+            btree_v1::find_symbol_table_node_from_source(
+                &source.stored(),
+                sym_table_msg.btree_address,
+                widths,
+                names,
+                target,
+            )
+        },
+        target,
+        |names, entry| TargetRef::parse(names, entry)?.to_link_target(),
+    )
+}
+
+/// Returns the version 1 group link whose raw name matches `name`, or [`None`] if absent.
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "workspace-private symbol-table reader behind #[doc(hidden)] __private"
+)]
+pub fn find_v1_group_link_from_bytes(
+    physical: PhysicalBytes<'_>,
+    sym_table_msg: &SymbolTableMessage,
+    widths: FormatWidths,
+    group_leaf_node_k: Option<NonZeroU16>,
+    name: &[u8],
+) -> Result<Option<Link>, FormatError> {
+    find_entry(
+        physical.bytes(),
+        sym_table_msg,
+        widths,
+        physical.address_map(),
+        group_leaf_node_k,
+        |names| {
+            btree_v1::find_symbol_table_node(
+                physical,
+                sym_table_msg.btree_address,
+                widths,
+                names,
+                name,
+            )
+        },
+        name,
+        |names, entry| decode_link(names, entry, widths.offsets),
+    )
+}
+
+/// Returns the version 1 group link whose raw name matches `name` through `source`, or [`None`] if
+/// absent.
+#[expect(
+    clippy::missing_errors_doc,
+    reason = "workspace-private symbol-table reader behind #[doc(hidden)] __private"
+)]
+pub fn find_v1_group_link(
+    source: PhysicalView<impl ReadAt<PhysicalAddress> + Copy>,
+    sym_table_msg: &SymbolTableMessage,
+    group_leaf_node_k: Option<NonZeroU16>,
+    name: &[u8],
+) -> Result<Option<Link>, FormatError> {
+    let widths = source.widths();
+    find_entry(
+        &source,
+        sym_table_msg,
+        widths,
+        source.address_map(),
+        group_leaf_node_k,
+        |names| {
+            btree_v1::find_symbol_table_node_from_source(
+                &source.stored(),
+                sym_table_msg.btree_address,
+                widths,
+                names,
+                name,
+            )
+        },
+        name,
+        |names, entry| decode_link(names, entry, widths.offsets),
+    )
 }
 
 #[expect(
@@ -371,7 +423,7 @@ pub fn locate_v1_group_entry_from_bytes(
     sym_table_msg: &SymbolTableMessage,
     widths: FormatWidths,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<LocatedSymbolTableEntry>, FormatError> {
     locate_entry(
         physical.bytes(),
@@ -392,7 +444,7 @@ pub fn locate_v1_group_entry(
     source: PhysicalView<impl ReadAt<PhysicalAddress> + Copy>,
     sym_table_msg: &SymbolTableMessage,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<LocatedSymbolTableEntry>, FormatError> {
     let widths = source.widths();
     locate_entry(
@@ -565,7 +617,7 @@ fn locate_entry(
     addresses: AddressMap,
     group_leaf_node_k: Option<NonZeroU16>,
     symbol_table_nodes: impl FnOnce() -> Result<Vec<RelativeAddress>, FormatError>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<LocatedSymbolTableEntry>, FormatError> {
     let (_, heap) = read_local_heap(file, sym_table_msg, widths, addresses)?;
     let range = heap.data_segment_range();
@@ -609,6 +661,83 @@ fn locate_entry(
     Ok(None)
 }
 
+fn find_entry<T>(
+    file: &(impl RangeReader + ?Sized),
+    sym_table_msg: &SymbolTableMessage,
+    widths: FormatWidths,
+    addresses: AddressMap,
+    group_leaf_node_k: Option<NonZeroU16>,
+    find_snod: impl FnOnce(LocalHeapDataSegment<'_>) -> Result<Option<RelativeAddress>, FormatError>,
+    target: &[u8],
+    decode: impl FnOnce(LocalHeapDataSegment<'_>, &SymbolTableEntry) -> Result<T, FormatError>,
+) -> Result<Option<T>, FormatError> {
+    let (_, heap) = read_local_heap(file, sym_table_msg, widths, addresses)?;
+    let range = heap.data_segment_range();
+    let bytes = file.read_range(range)?;
+    let names = heap.data_segment(FileRegion::new(range, &bytes)?)?;
+    let Some(snod_address) = find_snod(names)? else {
+        return Ok(None);
+    };
+    let (_, _, node) =
+        read_symbol_table_node(file, widths, addresses, group_leaf_node_k, snod_address)?;
+    let Some(entry) = search_symbol_table_node(&node, names, target)? else {
+        return Ok(None);
+    };
+    decode(names, &entry).map(Some)
+}
+
+// Matches `H5G__node_found` (`H5Gnode.c`, HDF5 2.2.0): binary search on raw local-heap name bytes.
+fn search_symbol_table_node(
+    node: &SymbolTableNode,
+    names: LocalHeapDataSegment<'_>,
+    target: &[u8],
+) -> Result<Option<SymbolTableEntry>, FormatError> {
+    let mut error = None;
+    let found =
+        node.entries
+            .binary_search_by(|entry| match names.name_bytes(entry.link_name_offset) {
+                Ok(entry_name) => entry_name.cmp(target),
+                Err(err) => {
+                    error = Some(err);
+                    Ordering::Equal
+                }
+            });
+    if let Some(err) = error {
+        return Err(err);
+    }
+    Ok(found
+        .ok()
+        .and_then(|index| node.entries.get(index).copied()))
+}
+
+// `H5G__ent_to_link` in `H5Gent.c` (HDF5 1.14.6 and 2.2.0) gives a symbol table entry's link
+// the ASCII character set and no creation index.
+pub(super) fn decode_link(
+    names: LocalHeapDataSegment<'_>,
+    entry: &SymbolTableEntry,
+    offset_width: OffsetWidth,
+) -> Result<Link, FormatError> {
+    let name = core_private::link_name_from_bytes(names.name_bytes(entry.link_name_offset)?)?;
+    let target = match TargetRef::parse(names, entry)? {
+        TargetRef::Hard(address) if address.is_undefined(offset_width) => {
+            return Err(FormatError::DefinedAddressIsUndefined {
+                address: RelativeAddress::undefined(offset_width).get(),
+                offset_size: offset_width.get(),
+            });
+        }
+        TargetRef::Hard(_) => CoreLinkTarget::Hard,
+        TargetRef::Soft(value) => {
+            CoreLinkTarget::Soft(core_private::soft_link_from_bytes(value.path_bytes()?)?)
+        }
+    };
+    Ok(core_private::link_from_parts(
+        name,
+        target,
+        None,
+        CharacterSet::Ascii,
+    ))
+}
+
 /// A link of a version 1 group, with its name borrowed from the local heap's data segment.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LinkRef<'a> {
@@ -629,19 +758,7 @@ impl<'a> LinkRef<'a> {
         entry: &SymbolTableEntry,
     ) -> Result<Self, FormatError> {
         let name = names.name(entry.link_name_offset)?;
-        let target = match entry.cache_type {
-            UNCACHED | CACHED_GROUP => TargetRef::Hard(entry.object_header_address),
-            SYMBOLIC_LINK => {
-                // The first four scratch-pad bytes store the local-heap offset of the link value,
-                // as defined in "Symbol Table Entry" of the format specification, version 4.0.
-                let [a, b, c, d, ..] = entry.scratch_pad;
-                TargetRef::Soft(SoftValue {
-                    names,
-                    offset: u64::from(u32::from_le_bytes([a, b, c, d])),
-                })
-            }
-            other => return Err(FormatError::InvalidSymbolTableCacheType(other)),
-        };
+        let target = TargetRef::parse(names, entry)?;
         Ok(Self { name, target })
     }
 
@@ -661,19 +778,6 @@ impl<'a> LinkRef<'a> {
                 value.path()?;
                 None
             }
-        })
-    }
-
-    /// Returns the link with its target copied.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`SoftValue::path`] for a symbolic link.
-    fn to_group_link(self) -> Result<GroupLink, FormatError> {
-        Ok(GroupLink {
-            name: String::from(self.name),
-            target: self.target.to_link_target()?.into(),
-            creation_order: None,
         })
     }
 
@@ -703,7 +807,26 @@ pub(super) enum TargetRef<'a> {
     Soft(SoftValue<'a>),
 }
 
-impl TargetRef<'_> {
+impl<'a> TargetRef<'a> {
+    fn parse(
+        names: LocalHeapDataSegment<'a>,
+        entry: &SymbolTableEntry,
+    ) -> Result<Self, FormatError> {
+        match entry.cache_type {
+            UNCACHED | CACHED_GROUP => Ok(Self::Hard(entry.object_header_address)),
+            SYMBOLIC_LINK => {
+                // The first four scratch-pad bytes store the local-heap offset of the link value,
+                // as defined in "Symbol Table Entry" of the format specification, version 4.0.
+                let [a, b, c, d, ..] = entry.scratch_pad;
+                Ok(Self::Soft(SoftValue {
+                    names,
+                    offset: u64::from(u32::from_le_bytes([a, b, c, d])),
+                }))
+            }
+            other => Err(FormatError::InvalidSymbolTableCacheType(other)),
+        }
+    }
+
     /// Returns the owned [`LinkTarget`], with the value of a symbolic link parsed.
     ///
     /// # Errors
@@ -735,6 +858,10 @@ impl<'a> SoftValue<'a> {
     fn path(self) -> Result<&'a str, FormatError> {
         self.names.name(self.offset)
     }
+
+    fn path_bytes(self) -> Result<&'a [u8], FormatError> {
+        self.names.name_bytes(self.offset)
+    }
 }
 
 /// Reads the header of the local heap `sym_table_msg` locates from `file`, and parses it.
@@ -742,7 +869,7 @@ impl<'a> SoftValue<'a> {
 /// # Errors
 ///
 /// Returns the errors of [`LocalHeapLocator::parse`] and of [`RangeReader::read_range`].
-fn read_local_heap(
+pub(super) fn read_local_heap(
     file: &(impl RangeReader + ?Sized),
     sym_table_msg: &SymbolTableMessage,
     widths: FormatWidths,
@@ -766,7 +893,7 @@ fn read_local_heap(
 /// Returns the errors of [`SymbolTableNodeLocator::parse`], of
 /// [`SymbolTableEntriesRef::parse`](hdf5_pure_format::__private::SymbolTableEntriesRef::parse),
 /// and of [`RangeReader::read_range`].
-fn read_symbol_table_node(
+pub(super) fn read_symbol_table_node(
     file: &(impl RangeReader + ?Sized),
     widths: FormatWidths,
     addresses: AddressMap,

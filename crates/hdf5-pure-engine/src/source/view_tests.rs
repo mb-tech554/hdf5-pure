@@ -376,18 +376,21 @@ fn superblock_and_opening_metadata_match_across_slice_custom_and_session_acquisi
         AccessMode::ReadOnly,
         &fixture.located.superblock,
     )
+    .unwrap()
     .into_table();
     let custom_table = OpeningMetadata::read(
         custom_view,
         AccessMode::ReadOnly,
         &fixture.located.superblock,
     )
+    .unwrap()
     .into_table();
     let session_table = OpeningMetadata::read(
         session_view,
         AccessMode::ReadOnly,
         &fixture.located.superblock,
     )
+    .unwrap()
     .into_table();
     assert_eq!(slice_table.is_some(), custom_table.is_some());
     assert_eq!(slice_table.is_some(), session_table.is_some());
@@ -431,7 +434,7 @@ fn group_resolution_matches_across_slice_custom_and_session_acquisitions(#[case]
     let custom_view = PhysicalView::with_format(&fixture.custom, fixture.context);
     let opened = OpenedSource::from_bytes(&fixture.image, fixture.context);
     let session_view = opened.physical_view();
-    let path = ObjectPath::parse("nested/values");
+    let path = ObjectPath::parse("nested/values").unwrap();
 
     let slice_target = group_v2::resolve_read_path_any(
         slice_view,
@@ -611,7 +614,9 @@ fn read_object_attributes_with_opening_table<'a>(
     superblock: &Superblock,
     root_header: &ObjectHeader,
 ) -> Vec<AttributeMessage> {
-    let table = OpeningMetadata::read(view, AccessMode::ReadOnly, superblock).into_table();
+    let table = OpeningMetadata::read(view, AccessMode::ReadOnly, superblock)
+        .unwrap()
+        .into_table();
     attribute::extract_attributes_full(view, AccessMode::ReadOnly, root_header, table.as_deref())
         .unwrap()
 }

@@ -1,6 +1,5 @@
 //! Positioned-I/O source for SWMR readers.
 
-#[cfg(feature = "std")]
 use alloc::boxed::Box;
 #[cfg(feature = "std")]
 use alloc::vec::Vec;
@@ -27,6 +26,7 @@ use hdf5_pure_core::PhysicalAddress;
 use hdf5_pure_core::Source;
 use hdf5_pure_core::Superblock;
 use hdf5_pure_format::__private::FormatWidths;
+use hdf5_pure_format::__private::SohmTable;
 #[cfg(feature = "fs")]
 use hdf5_pure_fs::__private::FileBackend;
 #[cfg(feature = "std")]
@@ -136,14 +136,17 @@ impl SwmrSource {
 
 #[cfg(feature = "std")]
 impl Source for SwmrSource {
+    #[inline]
     fn len(&self) -> u64 {
         self.source.live_len()
     }
 
+    #[inline]
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), FormatError> {
         self.source.read_at_live(offset, buf)
     }
 
+    #[inline]
     fn read_exact_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, FormatError> {
         self.source.read_exact_at_live(offset, len)
     }
@@ -155,6 +158,7 @@ impl Source for SwmrSource {
         }
     }
 
+    #[inline]
     fn metadata_origin(&self) -> Result<u64, FormatError> {
         self.source.metadata_origin()
     }
@@ -168,10 +172,12 @@ impl Source for SwmrSource {
         }
     }
 
+    #[inline]
     fn metadata_cache_stats(&self) -> Option<MetadataCacheStats> {
         self.cache.as_ref().and_then(LockedMetadataCache::stats)
     }
 
+    #[inline]
     fn reset_metadata_cache_stats(&self) {
         if let Some(cache) = &self.cache {
             cache.reset_stats();
@@ -253,7 +259,7 @@ impl RefreshableSource for FileBackend {
     }
 }
 
-/// Superblock metadata validated during a SWMR refresh before committing the updated file state.
+/// Superblock and shared-message metadata validated during a SWMR refresh before updating the file state.
 #[derive(Debug)]
 pub struct RefreshedSuperblock {
     /// Parsed superblock from the refreshed view.
@@ -262,6 +268,8 @@ pub struct RefreshedSuperblock {
     pub widths: FormatWidths,
     /// Validated file extent and address map of the refreshed image.
     pub opened: ImageBounds,
+    /// Shared-message master table read from the refreshed superblock extension, if present.
+    pub sohm_table: Option<Box<SohmTable>>,
 }
 
 /// Classifies an error as a metadata checksum mismatch eligible for SWMR retry.

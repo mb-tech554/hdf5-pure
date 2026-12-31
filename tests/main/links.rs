@@ -1,4 +1,4 @@
-use hdf5_pure::{CreationOrder, Error, File, FileBuilder, FileCreateProperties, Link, LinkKind};
+use hdf5_pure::{CreationOrder, Error, File, FileBuilder, FileCreateProperties, LinkTarget};
 use rstest::rstest;
 use test_util_hdf5::session;
 
@@ -18,7 +18,10 @@ fn links_report_creation_order_where_the_group_tracks_it(#[case] count: usize) {
 
     let mut links = file.root().links().unwrap();
     links.sort_by_key(|link| link.creation_order().unwrap());
-    let ordered: Vec<&str> = links.iter().map(Link::name).collect();
+    let ordered: Vec<&str> = links
+        .iter()
+        .map(|link| link.name().as_str().unwrap())
+        .collect();
     assert_eq!(ordered, names);
 }
 
@@ -83,8 +86,8 @@ fn sorted_names(group: &hdf5_pure::Group) -> Vec<String> {
         .links()
         .unwrap()
         .iter()
-        .inspect(|link| assert_eq!(link.kind(), &LinkKind::Hard))
-        .map(|link| link.name().to_owned())
+        .inspect(|link| assert_eq!(link.target(), &LinkTarget::Hard))
+        .map(|link| link.name().as_str().unwrap().to_owned())
         .collect();
     names.sort();
     names

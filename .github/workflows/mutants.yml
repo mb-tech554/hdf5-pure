@@ -30,7 +30,8 @@ jobs:
     permissions:
       pull-requests: read
     outputs:
-      run: ${{ github.event_name != 'pull_request' || steps.filter.outputs.run == 'true' || steps.rust.outputs.src == 'true' || steps.rust.outputs.crates == 'true' }}
+      run: ${{ github.event_name != 'pull_request' || steps.filter.outputs.run == 'true' || steps.rust.outputs.crates == 'true' || steps.rust.outputs.edit_root == 'true' || steps.rust.outputs.edit == 'true' }}
+      rust: ${{ steps.rust.outputs.crates == 'true' || steps.rust.outputs.edit_root == 'true' || steps.rust.outputs.edit == 'true' }}
     steps:
       - name: Filter the changed non-source paths
         id: filter
@@ -48,8 +49,6 @@ jobs:
               - justfile
               - scripts/constants.just
               - scripts/soundness.just
-              - .github/actions/install-tools/**
-              - .github/actions/setup-mold/**
               - .github/workflows/mutants.yml
 
       - name: Filter the changed mutable Rust paths
@@ -59,19 +58,8 @@ jobs:
         with:
           predicate-quantifier: every
           filters: |
-            src:
-              - 'src/**/*.rs'
-              - '!src/_guide/**'
-              - '!src/**/tests/**'
-              - '!src/**/tests.rs'
-              - '!src/**/*_tests.rs'
-              - '!src/**/*_test.rs'
-              - '!src/**/test_*.rs'
-              - '!src/**/test_util/**'
-              - '!src/**/native_crosschecks/**'
-              - '!src/**/native_crosschecks.rs'
             crates:
-              - 'crates/*/src/**/*.rs'
+              - 'crates/hdf5-pure-{core,data,filter,format,io,metadata,space}/src/**/*.rs'
               - '!crates/**/tests/**'
               - '!crates/**/tests.rs'
               - '!crates/**/*_tests.rs'
@@ -80,10 +68,20 @@ jobs:
               - '!crates/**/test_util/**'
               - '!crates/**/native_crosschecks/**'
               - '!crates/**/native_crosschecks.rs'
-              - '!crates/hdf5-pure-engine/src/image/logged.rs'
-              - '!crates/hdf5-pure-engine/src/reader/session_observer.rs'
               - '!crates/hdf5-pure-format/src/fixture.rs'
               - '!crates/hdf5-pure-metadata/src/filter_test_data.rs'
+            edit_root:
+              - 'crates/hdf5-pure-engine/src/edit.rs'
+            edit:
+              - 'crates/hdf5-pure-engine/src/edit/**/*.rs'
+              - '!crates/**/tests/**'
+              - '!crates/**/tests.rs'
+              - '!crates/**/*_tests.rs'
+              - '!crates/**/*_test.rs'
+              - '!crates/**/test_*.rs'
+              - '!crates/**/test_util/**'
+              - '!crates/**/native_crosschecks/**'
+              - '!crates/**/native_crosschecks.rs'
 
   # List diff mutants and compute the pull-request shard matrix.
   diff-plan:
@@ -91,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: changes
-    if: github.event_name == 'pull_request' && needs.changes.outputs.run == 'true'
+    if: github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true'
     env: &mutants-env
       # Keep unused Rust versions out of the cache compiler identity.
       RUSTUP_HOME: ${{ github.workspace }}/../rustup
@@ -110,53 +108,11 @@ jobs:
           # Fetch git history so `git diff` compares against the pull request base.
           fetch-depth: 0
 
-      - name: Check for mutable Rust files
-        id: scope
-        env:
-          BASE: ${{ github.base_ref }}
-        run: |
-          set -euo pipefail
-          diff_paths="$(git -c core.quotePath=false diff --name-only --diff-filter=d "origin/$BASE...HEAD")"
-          run=false
-          if [[ -n "$diff_paths" ]]; then
-            while IFS= read -r path; do
-              case "$path" in
-                src/_guide/* \
-                | */tests/* | */tests.rs | *_tests.rs | *_test.rs \
-                | */test_*.rs | */test_util/* \
-                | */native_crosschecks/* | */native_crosschecks.rs \
-                | crates/hdf5-pure-engine/src/image/logged.rs \
-                | crates/hdf5-pure-engine/src/reader/session_observer.rs \
-                | crates/hdf5-pure-format/src/fixture.rs \
-                | crates/hdf5-pure-metadata/src/filter_test_data.rs)
-                  continue
-                  ;;
-                src/*.rs)
-                  run=true
-                  break
-                  ;;
-                crates/*/*.rs)
-                  pkg_and_rest="${path#crates/}"
-                  pkg="${pkg_and_rest%%/*}"
-                  rest="${pkg_and_rest#*/}"
-                  if [[ "$rest" == src/*.rs && -f "crates/${pkg}/Cargo.toml" ]] \
-                    && ! grep -qE '^[[:space:]]*publish[[:space:]]*=[[:space:]]*false([[:space:]]|$|#)' "crates/${pkg}/Cargo.toml"; then
-                    run=true
-                    break
-                  fi
-                  ;;
-              esac
-            done <<< "$diff_paths"
-          fi
-          echo "run=${run}" >> "$GITHUB_OUTPUT"
-
       - name: Install Rust
-        if: steps.scope.outputs.run == 'true'
         run: rustup toolchain install --profile minimal
 
       - name: Install tools
-        if: steps.scope.outputs.run == 'true'
-        uses: $/.github/actions/install-tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
         with:
           tools: cargo-mutants just
 
@@ -164,21 +120,10 @@ jobs:
         id: plan
         env:
           BASE: ${{ github.base_ref }}
-          SCOPE_RUN: ${{ steps.scope.outputs.run }}
-          TARGET_MUTANTS_PER_SHARD: "12"
-          MAX_SHARDS: "12"
+          TARGET_MUTANTS_PER_SHARD: "30"
+          MAX_SHARDS: "4"
         run: |
           set -euo pipefail
-          if [[ "$SCOPE_RUN" != "true" ]]; then
-            {
-              echo "run=false"
-              echo "mutant_count=0"
-              echo "shard_count=0"
-              echo "shards=[]"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
           mutants_list="$(just soundness::mutants-diff "origin/$BASE" --list --colors never)"
           if [[ -z "$mutants_list" ]]; then
             mutant_count=0
@@ -241,7 +186,7 @@ jobs:
       - &mutants-mold
         name: Install and select mold
         id: mold
-        uses: $/.github/actions/setup-mold
+        uses: hdf5-pure/devtools/actions/setup-mold@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
 
       - &mutants-cache
         name: Cache Cargo
@@ -254,23 +199,39 @@ jobs:
 
       - &mutants-tools
         name: Install tools
-        uses: $/.github/actions/install-tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
         with:
           tools: cargo-mutants cargo-nextest just
 
       - name: Run diff mutation shard
         env:
           BASE: ${{ github.base_ref }}
+          # Override rust-cache so in-place mutants reuse unchanged codegen units.
+          CARGO_INCREMENTAL: "1"
           SHARD: ${{ matrix.shard }}
           SHARD_COUNT: ${{ needs.diff-plan.outputs.shard_count }}
         run: |
           set -euo pipefail
           status=0
           just soundness::mutants-diff "origin/$BASE" --in-place --profile ci-test-optimized --baseline=skip --timeout 180 --shard "${SHARD}/${SHARD_COUNT}" --sharding round-robin --annotations github || status=$?
-          if [[ "$status" -ne 0 && "$status" -ne 2 && "$status" -ne 3 ]]; then
-            mkdir -p mutants.out
-            printf 'diff shard %s/%s exited with status %s\n' "$SHARD" "$SHARD_COUNT" "$status" > mutants.out/failed.txt
+          if [[ "$status" -ne 0 ]]; then
+            if [[ "$status" -ne 2 && "$status" -ne 3 ]]; then
+              mkdir -p mutants.out
+              printf 'diff shard %s/%s exited with status %s\n' "$SHARD" "$SHARD_COUNT" "$status" > mutants.out/failed.txt
+            fi
             exit "$status"
+          fi
+
+      - name: Copy mutation results into shard directory
+        if: ${{ !cancelled() }}
+        env:
+          ARTIFACT_NAME: mutants-diff-${{ matrix.shard }}
+        run: &mutants-artifact |
+          set -euo pipefail
+          rm -rf mutants-artifact
+          if [[ -d mutants.out ]]; then
+            mkdir -p mutants-artifact
+            cp -R mutants.out "mutants-artifact/${ARTIFACT_NAME}"
           fi
 
       - name: Upload mutation results
@@ -278,7 +239,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-diff-${{ matrix.shard }}
-          path: mutants.out
+          path: mutants-artifact
           retention-days: 1
           if-no-files-found: ignore
 
@@ -333,7 +294,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [diff-plan, diff-shard]
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.diff-plan.result == 'success' && needs.diff-plan.outputs.run == 'true' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.diff-plan.result == 'success' && needs.diff-plan.outputs.run == 'true' && (needs.diff-shard.result == 'success' || needs.diff-shard.result == 'failure') }}
     permissions:
       contents: none
 
@@ -343,6 +304,8 @@ jobs:
         with:
           pattern: mutants-diff-*
           path: artifacts
+          # Extract each shard's top-level directory even when one artifact matches.
+          merge-multiple: true
 
       - name: Merge shard outcomes and write summary
         env:
@@ -376,7 +339,7 @@ jobs:
             done
           fi
 
-          if [[ "$DIFF_SHARD_RESULT" != "success" && ! -s "${out}/failed.txt" ]]; then
+          if [[ "$DIFF_SHARD_RESULT" != "success" && ! -s "${out}/failed.txt" && ! -s "${out}/missed.txt" && ! -s "${out}/timeout.txt" ]]; then
             printf 'diff-shard job finished with result %s\n' "$DIFF_SHARD_RESULT" >> "${out}/failed.txt"
           fi
 
@@ -482,7 +445,7 @@ jobs:
       - name: Fail if any dependency failed
         if: >-
           contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-          || (needs.changes.outputs.run == 'true' && needs.diff-plan.result == 'skipped')
+          || (needs.changes.outputs.rust == 'true' && needs.diff-plan.result == 'skipped')
           || (needs.diff-plan.outputs.run == 'true' && (needs.diff-shard.result == 'skipped' || needs.diff.result == 'skipped'))
         run: exit 1
 
@@ -513,6 +476,8 @@ jobs:
 
       - name: Run space mutation shard
         env:
+          # Override rust-cache so in-place mutants reuse unchanged codegen units.
+          CARGO_INCREMENTAL: "1"
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
@@ -524,12 +489,18 @@ jobs:
             exit "$status"
           fi
 
+      - name: Copy mutation results into shard directory
+        if: ${{ !cancelled() }}
+        env:
+          ARTIFACT_NAME: mutants-space-${{ matrix.shard }}
+        run: *mutants-artifact
+
       - name: Upload mutation results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-space-${{ matrix.shard }}
-          path: mutants.out
+          path: mutants-artifact
           retention-days: 1
           if-no-files-found: ignore
 
@@ -561,6 +532,8 @@ jobs:
 
       - name: Run edit-core mutation shard
         env:
+          # Override rust-cache so in-place mutants reuse unchanged codegen units.
+          CARGO_INCREMENTAL: "1"
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
@@ -572,12 +545,18 @@ jobs:
             exit "$status"
           fi
 
+      - name: Copy mutation results into shard directory
+        if: ${{ !cancelled() }}
+        env:
+          ARTIFACT_NAME: mutants-edit-core-${{ matrix.shard }}
+        run: *mutants-artifact
+
       - name: Upload mutation results
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mutants-edit-core-${{ matrix.shard }}
-          path: mutants.out
+          path: mutants-artifact
           retention-days: 1
           if-no-files-found: ignore
 
@@ -603,6 +582,8 @@ jobs:
         with:
           pattern: mutants-*
           path: artifacts
+          # Extract each shard's top-level directory even when one artifact matches.
+          merge-multiple: true
 
       - name: Merge shard outcomes and write summary
         env:

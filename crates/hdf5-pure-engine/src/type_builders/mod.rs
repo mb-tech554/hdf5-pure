@@ -50,10 +50,10 @@ use crate::creation_order::CreationOrder;
 use crate::dataset_request::{PreparedBytes, PreparedElements, PreparedStorage, StagedFill};
 use crate::error::FormatError;
 use crate::filter_pipeline::RetainedFilterPipeline;
-use crate::object_path::LinkName;
-use crate::object_path::LinkNameBuf;
 use crate::object_path::ObjectPathBuf;
 use crate::object_path::ObjectTarget;
+use crate::object_path::PathComponent;
+use crate::object_path::PathComponentBuf;
 
 mod contents;
 mod link_order;
@@ -158,14 +158,18 @@ impl AttributeSpecs {
     }
 
     /// Copies committed datatype targets with their attribute indices, in insertion order.
-    pub fn committed_datatype_targets(&self) -> Vec<(usize, ObjectTarget)> {
-        self.iter()
-            .enumerate()
-            .filter_map(|(index, (_, spec))| {
-                spec.committed_datatype_target()
-                    .map(|target| (index, target.clone()))
-            })
-            .collect()
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::InvalidLinkName`] if a committed datatype target path is invalid.
+    pub fn committed_datatype_targets(&self) -> Result<Vec<(usize, ObjectTarget)>, FormatError> {
+        let mut targets = Vec::new();
+        for (index, (_, spec)) in self.iter().enumerate() {
+            if let Some(target) = spec.committed_datatype_target()? {
+                targets.push((index, target.clone()));
+            }
+        }
+        Ok(targets)
     }
 
     /// Iterates over the index and strings of each variable-length string attribute, in first
@@ -227,7 +231,7 @@ pub enum AttrSpec {
     /// A decoded value whose attribute refers to a committed datatype.
     CommittedValue {
         value: AttrValue,
-        target: ObjectTarget,
+        target: Result<ObjectTarget, Box<FormatError>>,
     },
     /// A decoded value the writer encodes with `build_attr_message`.
     Value(AttrValue),
@@ -273,7 +277,10 @@ impl AttrSpec {
     /// exceeds [`u32::MAX`] bytes.
     pub fn to_message(&self, name: &str) -> Result<AttributeMessage, FormatError> {
         match self {
-            Self::CommittedValue { value, .. } => {
+            Self::CommittedValue { value, target } => {
+                if let Err(error) = target {
+                    return Err(error.as_ref().clone());
+                }
                 let mut message = build_attr_message(name, value)?;
                 message.datatype_location = DatatypeLocation::Committed(RelativeAddress::ZERO);
                 Ok(message)
@@ -299,10 +306,17 @@ impl AttrSpec {
 
     /// Returns the committed datatype target, or `None` if the message keeps its own datatype
     /// location.
-    pub fn committed_datatype_target(&self) -> Option<&ObjectTarget> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormatError::InvalidLinkName`] if a committed datatype target path is invalid.
+    pub fn committed_datatype_target(&self) -> Result<Option<&ObjectTarget>, FormatError> {
         match self {
-            Self::CommittedValue { target, .. } => Some(target),
-            Self::Value(_) => None,
+            Self::CommittedValue { target, .. } => target
+                .as_ref()
+                .map(Some)
+                .map_err(|error| error.as_ref().clone()),
+            Self::Value(_) => Ok(None),
             Self::Verbatim {
                 committed_datatype_target,
                 ..
@@ -310,7 +324,7 @@ impl AttrSpec {
             | Self::VerbatimVarLen {
                 committed_datatype_target,
                 ..
-            } => committed_datatype_target.as_ref(),
+            } => Ok(committed_datatype_target.as_ref()),
         }
     }
 
@@ -1053,7 +1067,7 @@ pub struct DatasetBuilder {
     pub(crate) fill_time: Option<FillTime>,
     /// The committed datatype target for this dataset's element type, or `None` to encode the
     /// type in the header.
-    pub(crate) committed_datatype_target: Option<ObjectTarget>,
+    pub(crate) committed_datatype_target: Option<Result<ObjectTarget, Box<FormatError>>>,
     #[cfg(feature = "provenance")]
     pub(crate) provenance: Option<ProvenanceConfig>,
 }
@@ -1072,12 +1086,18 @@ impl DatasetBuilder {
     /// `path` identifies a datatype committed with
     /// [`FileBuilder::commit_datatype`](crate::FileBuilder::commit_datatype) or
     /// [`GroupBuilder::commit_datatype`], and identifies it whichever way it is spelled, as it
-    /// does for `Group::dataset`.
+    /// does for `Group::dataset`. File finalization and editor staging return
+    /// [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte.
     ///
     /// [`Group::create_dataset`](crate::Group::create_dataset) cannot add such a dataset to an
     /// open file. Write it in a new file with [`FileBuilder`](crate::FileBuilder).
     pub fn with_committed_datatype(&mut self, path: &str) -> &mut Self {
-        self.with_committed_datatype_target(ObjectTarget::Path(ObjectPathBuf::parse(path)))
+        self.committed_datatype_target = Some(
+            ObjectPathBuf::parse(path)
+                .map(ObjectTarget::Path)
+                .map_err(Box::new),
+        );
+        self
     }
 
     /// Sets the dataset's fill time policy.
@@ -1114,6 +1134,8 @@ impl DatasetBuilder {
     /// Stages an attribute using the committed datatype at `path`.
     ///
     /// The datatype implied by `value` must match the datatype committed at `path`.
+    /// File finalization and editor staging return [`FormatError::InvalidLinkName`] if any
+    /// component of `path` contains a NUL byte.
     /// See [`Self::set_attr`] for replacement and ordering.
     ///
     /// [`Group::create_dataset`](crate::Group::create_dataset) cannot add a dataset with such an
@@ -1240,7 +1262,9 @@ impl DatasetBuilder {
     /// [`with_shape`](Self::with_shape) afterwards. `with_dtype` is deprecated, and no other
     /// method writes path references in arrays or compounds.
     ///
-    /// File finalization and editor staging return [`FormatError::LogicalShapeDataMismatch`] if
+    /// File finalization and editor staging return [`FormatError::InvalidLinkName`] if any
+    /// component of a path in `paths` contains a NUL byte. They return
+    /// [`FormatError::LogicalShapeDataMismatch`] if
     /// the elements do not take up 8 bytes per path in total. If they do and `paths` is
     /// nonempty, they return [`FormatError::DatasetReferenceTargetMismatch`] for a datatype that
     /// is not made up entirely of 8-byte object references.
@@ -1256,10 +1280,13 @@ impl DatasetBuilder {
     /// targets at `File::commit`, which rejects a target it is still
     /// writing, and one it deletes, with [`Error::EditUnsupported`](crate::Error::EditUnsupported).
     pub fn with_path_references(&mut self, paths: &[&str]) -> &mut Self {
-        let targets = paths
-            .iter()
-            .map(|path| ObjectRefTarget::Path(ObjectPathBuf::parse(path)))
-            .collect();
+        let mut targets = Vec::with_capacity(paths.len());
+        for path in paths {
+            match ObjectPathBuf::parse(path) {
+                Ok(parsed) => targets.push(ObjectRefTarget::Path(parsed)),
+                Err(error) => return self.stage_elements(paths.len() as u64, Err(error)),
+            }
+        }
         self.with_object_references(targets)
     }
 
@@ -2128,7 +2155,7 @@ impl DatasetBuilderExt for DatasetBuilder {
     }
 
     fn with_committed_datatype_target(&mut self, target: ObjectTarget) -> &mut Self {
-        self.committed_datatype_target = Some(target);
+        self.committed_datatype_target = Some(Ok(target));
         self
     }
 
@@ -2399,7 +2426,7 @@ impl fmt::Debug for DatasetBuilder {
 #[must_use = "finish the builder and add the group to its parent, or use create_group_with"]
 pub struct GroupBuilder {
     /// The parsed link name, or the error to return when writing a detached group.
-    name: Result<LinkNameBuf, FormatError>,
+    name: Result<PathComponentBuf, FormatError>,
     link_phase_change: LinkPhaseChange,
     link_creation_order: CreationOrder,
     datasets: Vec<DatasetBuilder>,
@@ -2411,7 +2438,7 @@ pub struct GroupBuilder {
 
 impl GroupBuilder {
     /// Initializes an empty detached builder with a parsed name or deferred name error.
-    fn from_name(name: Result<LinkNameBuf, FormatError>) -> Self {
+    fn from_name(name: Result<PathComponentBuf, FormatError>) -> Self {
         Self {
             name,
             link_phase_change: LinkPhaseChange::default(),
@@ -2492,7 +2519,8 @@ impl GroupBuilder {
     /// Creates a dataset in this group under `name`, and returns the builder that configures
     /// its data, shape, and attributes.
     ///
-    /// `name` is one link name: not empty, not `.`, and holding no `/`. The write reports
+    /// `name` is one link name: not empty, not `.`, and containing neither `/` nor a NUL byte.
+    /// The write reports
     /// [`FormatError::InvalidLinkName`] for a name that is not a component of an object path, and
     /// [`FormatError::DuplicateLinkName`] if another child in this group has the same name.
     #[expect(
@@ -2514,7 +2542,8 @@ impl GroupBuilder {
     /// [`finish`](Self::finish) on it, then pass the result to
     /// [`add_group`](Self::add_group).
     ///
-    /// `name` is one link name: not empty, not `.`, and holding no `/`. The write reports
+    /// `name` is one link name: not empty, not `.`, and containing neither `/` nor a NUL byte.
+    /// The write reports
     /// [`FormatError::InvalidLinkName`] for a name that is not a component of an object path, and
     /// [`FormatError::DuplicateLinkName`] if another child in this group has the same name.
     pub fn create_group(&mut self, name: &str) -> Self {
@@ -2532,8 +2561,8 @@ impl GroupBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidLinkName`] if `name` is empty, is `.`, or contains `/`,
-    /// before calling `configure`. Returns the callback's error if `configure` fails.
+    /// Returns [`FormatError::InvalidLinkName`] if `name` is empty, is `.`, or contains `/` or a
+    /// NUL byte, before calling `configure`. Returns the callback's error if `configure` fails.
     ///
     /// # Examples
     ///
@@ -2586,6 +2615,8 @@ impl GroupBuilder {
     /// Stages an attribute using the committed datatype at `path`.
     ///
     /// The datatype implied by `value` must match the datatype committed at `path`.
+    /// When producing output, the writer returns [`FormatError::InvalidLinkName`] if any
+    /// component of `path` contains a NUL byte.
     /// See [`Self::set_attr`] for replacement and ordering.
     pub fn set_attr_committed(&mut self, name: &str, value: AttrValue, path: &str) {
         self.attrs
@@ -2598,7 +2629,8 @@ impl GroupBuilder {
     /// for what a committed datatype is and how datasets and attributes name one.
     /// The path they use is this group's path joined with `name`.
     ///
-    /// `name` is one link name: not empty, not `.`, and holding no `/`. The write reports
+    /// `name` is one link name: not empty, not `.`, and containing neither `/` nor a NUL byte.
+    /// The write reports
     /// [`FormatError::InvalidLinkName`] for a name that is not a component of an object path, and
     /// [`FormatError::DuplicateLinkName`] if another child in this group has the same name.
     pub fn commit_datatype(&mut self, name: &str, datatype: Datatype) {
@@ -2644,18 +2676,24 @@ impl GroupBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidLinkName`] if `name` is empty, is `.`, or contains `/`,
-    /// before calling `configure`. Returns the callback's error if `configure` fails.
+    /// Returns [`FormatError::InvalidLinkName`] if `name` is empty, is `.`, or contains `/` or a
+    /// NUL byte, before calling `configure`. Returns the callback's error if `configure` fails.
     pub(crate) fn build_with(
         name: &str,
         configure: impl FnOnce(&mut Self) -> Result<(), FormatError>,
     ) -> Result<FinishedGroup, FormatError> {
-        let name =
-            LinkName::new(name).ok_or_else(|| FormatError::InvalidLinkName(name.to_owned()))?;
-        let mut builder = Self::from_name(Ok(LinkNameBuf::from(name)));
+        let name = PathComponent::new(name)
+            .ok_or_else(|| FormatError::InvalidLinkName(name.to_owned()))?;
+        let mut builder = Self::from_name(Ok(PathComponentBuf::from(name)));
         configure(&mut builder)?;
-        if builder.name.as_ref().ok().map(LinkNameBuf::as_link_name) != Some(name) {
-            builder.name = Ok(LinkNameBuf::from(name));
+        if builder
+            .name
+            .as_ref()
+            .ok()
+            .map(PathComponentBuf::as_component)
+            != Some(name)
+        {
+            builder.name = Ok(PathComponentBuf::from(name));
         }
         Ok(builder.finish())
     }
@@ -2703,7 +2741,8 @@ pub trait GroupBuilderExt: Sized {
 impl GroupBuilderExt for GroupBuilder {
     fn new(name: &str) -> Self {
         Self::from_name(
-            LinkNameBuf::new(name).ok_or_else(|| FormatError::InvalidLinkName(name.to_owned())),
+            PathComponentBuf::new(name)
+                .ok_or_else(|| FormatError::InvalidLinkName(name.to_owned())),
         )
     }
 
@@ -2756,7 +2795,7 @@ impl fmt::Debug for GroupBuilder {
 #[must_use = "add the finished group to its parent"]
 pub struct FinishedGroup {
     /// The parsed link name, or the error to return when writing a detached group.
-    pub(crate) name: Result<LinkNameBuf, FormatError>,
+    pub(crate) name: Result<PathComponentBuf, FormatError>,
     pub(crate) link_phase_change: LinkPhaseChange,
     pub(crate) link_creation_order: CreationOrder,
     pub(crate) datasets: Vec<DatasetBuilder>,
@@ -2769,7 +2808,7 @@ pub struct FinishedGroup {
 /// The owned fields extracted from a [`FinishedGroup`] through [`FinishedGroupExt::into_parts`].
 pub(crate) struct FinishedGroupParts {
     /// The parsed link name, or the error to return when writing a detached group.
-    pub name: Result<LinkNameBuf, FormatError>,
+    pub name: Result<PathComponentBuf, FormatError>,
     pub link_phase_change: LinkPhaseChange,
     pub link_creation_order: CreationOrder,
     pub datasets: Vec<DatasetBuilder>,
@@ -2844,7 +2883,9 @@ pub(crate) struct CommittedDatatype {
 pub(crate) fn committed_attr_spec(value: AttrValue, path: &str) -> AttrSpec {
     AttrSpec::CommittedValue {
         value,
-        target: ObjectTarget::Path(ObjectPathBuf::parse(path)),
+        target: ObjectPathBuf::parse(path)
+            .map(ObjectTarget::Path)
+            .map_err(Box::new),
     }
 }
 

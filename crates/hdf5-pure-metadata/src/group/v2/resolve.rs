@@ -1,11 +1,12 @@
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::iter;
 use core::num::NonZeroU16;
 
 use hdf5_pure_core::__private::{NonEmptyRange, ReadAt};
 use hdf5_pure_core::{
-    FormatError, MessageType, OffsetWidth, PhysicalAddress, RelativeAddress, Superblock,
+    FormatError, Link, MessageType, OffsetWidth, PhysicalAddress, RelativeAddress, Superblock,
 };
 use hdf5_pure_format::__private as format;
 use hdf5_pure_format::__private::AccessMode;
@@ -25,16 +26,15 @@ use hdf5_pure_format::__private::Narrow as _;
 use hdf5_pure_format::__private::ObjectHeader;
 use hdf5_pure_format::__private::SymbolTableMessage;
 use hdf5_pure_format::__private::SymbolicLinkTarget;
-use hdf5_pure_format::__private::UserLinkKind;
 use hdf5_pure_format::__private::{BTREE_V2_LINK_CREATION_ORDER, BTREE_V2_LINK_NAME};
 
 use crate::address::AddressMap;
 use crate::btree_v2::{self, BTreeV2Source};
 use crate::dense_storage::{self, DenseIndex};
 use crate::fractal_heap::{self, HeapObjectReader, HeapSource};
-use crate::group::v1::{self as group_v1, GroupEntry};
+use crate::group::v1::{self as group_v1, GroupEntry, V1GroupLinkCursor};
 use crate::object_header;
-use crate::object_path::{LinkName, ObjectPath, ObjectPathBuf, SoftLinkPath};
+use crate::object_path::{ObjectPath, ObjectPathBuf, PathComponent, SoftLinkPath};
 use crate::view::{PhysicalBytes, PhysicalView, StoredBytes};
 
 /// Distinguishes missing components and intermediate non-group objects from format errors.
@@ -136,7 +136,7 @@ pub fn resolve_link_path(
     start: u64,
     base: &ObjectPathBuf,
     path: &ObjectPath<'_>,
-    lookup: impl FnMut(u64, LinkName<'_>) -> Result<ChildLookup, FormatError>,
+    lookup: impl FnMut(u64, PathComponent<'_>) -> Result<ChildLookup, FormatError>,
 ) -> Result<u64, ResolveError> {
     LinkResolver {
         root,
@@ -153,7 +153,7 @@ struct LinkResolver<F> {
     lookup: F,
 }
 
-impl<F: FnMut(u64, LinkName<'_>) -> Result<ChildLookup, FormatError>> LinkResolver<F> {
+impl<F: FnMut(u64, PathComponent<'_>) -> Result<ChildLookup, FormatError>> LinkResolver<F> {
     fn resolve(
         &mut self,
         start: u64,
@@ -393,7 +393,7 @@ impl ChildLookup {
                 filename,
                 object_path,
             }),
-            Some(NamedLinkTarget::UserDefined(_)) => Self::Found(ChildTarget::UserDefined),
+            Some(NamedLinkTarget::UserDefined) => Self::Found(ChildTarget::UserDefined),
             None => Self::Absent,
         })
     }
@@ -415,77 +415,16 @@ pub enum ChildTarget {
     UserDefined,
 }
 
-/// A link of a group with its name and unresolved target.
-#[derive(Debug, Eq, PartialEq)]
-pub struct GroupLink {
-    /// The link name, with replacement for invalid UTF-8.
-    pub name: String,
-    /// The stored target.
-    pub target: NamedLinkTarget,
-    /// The creation index, if the group tracks creation order.
-    pub creation_order: Option<u64>,
-}
-
-impl GroupLink {
-    /// Parses a complete Link message.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`LinkMessageView::parse_prefix`], and
-    /// [`FormatError::InvalidSoftLinkEncoding`] for a soft target that is not UTF-8.
-    fn read(data: &[u8], offset_width: OffsetWidth) -> Result<Self, FormatError> {
-        let view = LinkMessageView::parse_prefix(data, offset_width)?;
-        Ok(Self {
-            name: String::from_utf8_lossy(view.name_bytes()).into_owned(),
-            target: NamedLinkTarget::from_view(view.target())?,
-            creation_order: view.creation_order(),
-        })
-    }
-}
-
 /// A link target read from a group before resolving hard addresses or parsing soft paths.
 #[derive(Debug, Eq, PartialEq)]
-pub enum NamedLinkTarget {
-    /// A file name and object path in another file, with replacement for invalid UTF-8.
+pub(super) enum NamedLinkTarget {
     External {
         filename: String,
         object_path: String,
     },
-    /// The stored address of an object header.
     Hard(RelativeAddress),
-    /// The stored path of a soft link.
     Soft(String),
-    /// The class of an application-defined link whose payload is not interpreted.
-    UserDefined(UserLinkKind),
-}
-
-impl NamedLinkTarget {
-    /// Copies a borrowed target.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FormatError::InvalidSoftLinkEncoding`] for a soft target that is not UTF-8.
-    fn from_view(target: LinkTargetView<'_>) -> Result<Self, FormatError> {
-        Ok(match target {
-            LinkTargetView::Hard {
-                object_header_address,
-                ..
-            } => Self::Hard(object_header_address),
-            LinkTargetView::Soft { target_path } => {
-                let path = core::str::from_utf8(target_path)
-                    .map_err(|source| FormatError::InvalidSoftLinkEncoding { source })?;
-                Self::Soft(String::from(path))
-            }
-            LinkTargetView::External {
-                filename,
-                object_path,
-            } => Self::External {
-                filename: String::from_utf8_lossy(filename).into_owned(),
-                object_path: String::from_utf8_lossy(object_path).into_owned(),
-            },
-            LinkTargetView::UserDefined { kind, .. } => Self::UserDefined(kind),
-        })
-    }
+    UserDefined,
 }
 
 impl From<LinkTarget> for NamedLinkTarget {
@@ -522,7 +461,7 @@ pub fn find_child_target_from_bytes(
     group_address: u64,
     widths: FormatWidths,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<ChildLookup, FormatError> {
     let file_data = physical.bytes();
     let addresses = physical.address_map();
@@ -574,7 +513,7 @@ pub fn find_child_target(
     access_mode: AccessMode,
     group_address: u64,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<ChildLookup, FormatError> {
     let widths = source.widths();
     let addresses = source.address_map();
@@ -612,7 +551,7 @@ pub fn find_child_target(
 /// message from its Link messages, [`filtered_is_group`] combines `saw_link` with
 /// [`ObjectHeader::is_group`] to match an unfiltered parse.
 fn wanted_link_only<'a>(
-    name: LinkName<'a>,
+    name: PathComponent<'a>,
     saw_link: &'a mut bool,
 ) -> impl FnMut(MessageType, BorrowedBody<'_>) -> bool + 'a {
     move |ty, body| {
@@ -667,7 +606,7 @@ pub(super) fn filtered_is_group(header: &ObjectHeader, saw_link: bool) -> bool {
 pub(super) fn scan_compact_links(
     object_header: &ObjectHeader,
     offset_width: OffsetWidth,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<NamedLinkTarget>, FormatError> {
     let mut found = None;
     for msg in &object_header.messages {
@@ -700,7 +639,7 @@ pub(super) fn find_noncompact_link_from_bytes(
     header: &ObjectHeader,
     widths: FormatWidths,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<NamedLinkTarget>, FormatError> {
     if let Some((_, body)) = header
         .message_bodies()
@@ -727,14 +666,17 @@ pub(super) fn find_noncompact_link_from_bytes(
     let btree = BTreeV2Header::parse_at(file_data, index.get().to_usize()?, widths)?;
     let index = BTreeV2LinkNameIndex::new(&btree, widths.offsets, heap_header.heap_id_length)?;
     let layout = FractalHeapIdLayout::new(&heap_header, widths.offsets, widths.lengths);
-    let mut heap =
-        HeapObjectReader::new(heap_source, &heap_header, heap_address, access_mode, widths);
     if !name.as_str().contains(char::REPLACEMENT_CHARACTER) {
+        let mut heap =
+            HeapObjectReader::new(heap_source, heap_header, heap_address, access_mode, widths);
         return find_indexed_dense_link(&stored, &index, widths.offsets, name, |id| {
             heap.read(layout.parse(id)?)
         });
     }
     let records = btree_v2::collect_btree_v2_records(stored, &btree, widths.offsets)?;
+    let mut heap =
+        HeapObjectReader::new(heap_source, heap_header, heap_address, access_mode, widths)
+            .with_direct_block_cache();
     let mut found = None;
     for record in &records {
         let (_, id) = index.record(&record.data)?;
@@ -757,7 +699,7 @@ pub(super) fn find_noncompact_link(
     access_mode: AccessMode,
     header: &ObjectHeader,
     group_leaf_node_k: Option<NonZeroU16>,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<NamedLinkTarget>, FormatError> {
     let widths = source.widths();
     if let Some((_, body)) = header
@@ -784,9 +726,9 @@ pub(super) fn find_noncompact_link(
     let btree = BTreeV2Header::parse_from_source(&BTreeV2Source::new(&stored), index, widths)?;
     let index = BTreeV2LinkNameIndex::new(&btree, widths.offsets, heap_header.heap_id_length)?;
     let layout = FractalHeapIdLayout::new(&heap_header, widths.offsets, widths.lengths);
-    let mut heap =
-        HeapObjectReader::new(heap_source, &heap_header, heap_address, access_mode, widths);
     if !name.as_str().contains(char::REPLACEMENT_CHARACTER) {
+        let mut heap =
+            HeapObjectReader::new(heap_source, heap_header, heap_address, access_mode, widths);
         return find_indexed_dense_link(&stored, &index, widths.offsets, name, |id| {
             heap.read(layout.parse(id)?)
         });
@@ -796,6 +738,9 @@ pub(super) fn find_noncompact_link(
         &btree,
         widths.offsets,
     )?;
+    let mut heap =
+        HeapObjectReader::new(heap_source, heap_header, heap_address, access_mode, widths)
+            .with_direct_block_cache();
     let mut found = None;
     for record in &records {
         let (_, id) = index.record(&record.data)?;
@@ -818,7 +763,7 @@ pub(super) fn find_indexed_dense_link(
     reader: &(impl ReadAt<RelativeAddress> + ?Sized),
     index: &BTreeV2LinkNameIndex,
     offset_width: OffsetWidth,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
     mut read_heap: impl FnMut(&[u8]) -> Result<Vec<u8>, FormatError>,
 ) -> Result<Option<NamedLinkTarget>, FormatError> {
     let wanted_hash = format::jenkins_lookup3(name.as_str().as_bytes());
@@ -847,11 +792,30 @@ pub(super) fn find_indexed_dense_link(
 fn read_named_target(
     data: &[u8],
     offset_width: OffsetWidth,
-    name: LinkName<'_>,
+    name: PathComponent<'_>,
 ) -> Result<Option<NamedLinkTarget>, FormatError> {
-    LinkMessageView::target_if_named(data, offset_width, name.as_str())?
-        .map(NamedLinkTarget::from_view)
-        .transpose()
+    let Some(target) = LinkMessageView::target_if_named(data, offset_width, name.as_str())? else {
+        return Ok(None);
+    };
+    Ok(Some(match target {
+        LinkTargetView::Hard {
+            object_header_address,
+            ..
+        } => NamedLinkTarget::Hard(object_header_address),
+        LinkTargetView::Soft { target_path } => {
+            let path = core::str::from_utf8(target_path)
+                .map_err(|source| FormatError::InvalidSoftLinkEncoding { source })?;
+            NamedLinkTarget::Soft(String::from(path))
+        }
+        LinkTargetView::External {
+            filename,
+            object_path,
+        } => NamedLinkTarget::External {
+            filename: String::from_utf8_lossy(filename).into_owned(),
+            object_path: String::from_utf8_lossy(object_path).into_owned(),
+        },
+        LinkTargetView::UserDefined { .. } => NamedLinkTarget::UserDefined,
+    }))
 }
 
 /// Returns one entry per hard link in resident dense storage.
@@ -906,7 +870,8 @@ fn collect_dense_links<T>(
     let records = btree_v2::collect_btree_v2_records(source, &btree_hdr, widths.offsets)?;
 
     let layout = FractalHeapIdLayout::new(&fh, widths.offsets, widths.lengths);
-    let mut heap = HeapObjectReader::new(heap_source, &fh, fh_addr, access_mode, widths);
+    let mut heap = HeapObjectReader::new(heap_source, fh, fh_addr, access_mode, widths)
+        .with_direct_block_cache();
     let mut links = Vec::new();
     for record in &records {
         let id_bytes = context.record(&record.data)?.heap_id();
@@ -1100,8 +1065,7 @@ pub fn resolve_group_entries(
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::ObjectHeaderNotAGroup`] if the header does not describe a group,
-/// [`FormatError::InvalidSoftLinkEncoding`] for a soft target that is not UTF-8, and the
+/// Returns [`FormatError::ObjectHeaderNotAGroup`] if the header does not describe a group, and the
 /// [`FormatError`] of the first structure of the group that does not parse.
 pub fn resolve_group_links_from_bytes(
     physical: PhysicalBytes<'_>,
@@ -1109,19 +1073,15 @@ pub fn resolve_group_links_from_bytes(
     object_header: &ObjectHeader,
     widths: FormatWidths,
     group_leaf_node_k: Option<NonZeroU16>,
-) -> Result<Vec<GroupLink>, FormatError> {
+) -> Result<Vec<Link>, FormatError> {
     if let Some(symbol_table) = find_symbol_table(object_header, widths.offsets)? {
-        return group_v1::list_v1_group_links_from_bytes(
-            physical,
-            &symbol_table,
-            widths,
-            group_leaf_node_k,
-        );
+        let mut cursor = V1GroupLinkCursor::new(symbol_table, widths, group_leaf_node_k);
+        return iter::from_fn(|| cursor.next_link_from_bytes(physical).transpose()).collect();
     }
     if !object_header.is_v2_group() {
         return Err(FormatError::ObjectHeaderNotAGroup);
     }
-    let read_link = |data: &[u8]| GroupLink::read(data, widths.offsets).map(Some);
+    let read_link = |data: &[u8]| read_link(data, widths.offsets).map(Some);
     let link_info = find_link_info(object_header, widths.offsets)?;
     match link_info.fractal_heap_address() {
         Some(heap_address) => collect_dense_links(
@@ -1147,15 +1107,16 @@ pub fn resolve_group_links(
     access_mode: AccessMode,
     object_header: &ObjectHeader,
     group_leaf_node_k: Option<NonZeroU16>,
-) -> Result<Vec<GroupLink>, FormatError> {
+) -> Result<Vec<Link>, FormatError> {
     let widths = source.widths();
     if let Some(symbol_table) = find_symbol_table(object_header, widths.offsets)? {
-        return group_v1::list_v1_group_links(source, &symbol_table, group_leaf_node_k);
+        let mut cursor = V1GroupLinkCursor::new(symbol_table, widths, group_leaf_node_k);
+        return iter::from_fn(|| cursor.next_link(source).transpose()).collect();
     }
     if !object_header.is_v2_group() {
         return Err(FormatError::ObjectHeaderNotAGroup);
     }
-    let read_link = |data: &[u8]| GroupLink::read(data, widths.offsets).map(Some);
+    let read_link = |data: &[u8]| read_link(data, widths.offsets).map(Some);
     let link_info = find_link_info(object_header, widths.offsets)?;
     match link_info.fractal_heap_address() {
         Some(heap_address) => collect_dense_links_from_source(
@@ -1168,6 +1129,10 @@ pub fn resolve_group_links(
         ),
         None => collect_compact_links(object_header, read_link),
     }
+}
+
+fn read_link(data: &[u8], offset_width: OffsetWidth) -> Result<Link, FormatError> {
+    Ok(LinkMessageView::parse_prefix(data, offset_width)?.to_link())
 }
 
 fn find_symbol_table(
@@ -1274,7 +1239,8 @@ fn collect_dense_links_from_source<T>(
     )?;
 
     let layout = FractalHeapIdLayout::new(&fh, widths.offsets, widths.lengths);
-    let mut heap = HeapObjectReader::new(heap_source, &fh, fh_addr, access_mode, widths);
+    let mut heap = HeapObjectReader::new(heap_source, fh, fh_addr, access_mode, widths)
+        .with_direct_block_cache();
     let mut links = Vec::new();
     for record in &records {
         let id_bytes = context.record(&record.data)?.heap_id();

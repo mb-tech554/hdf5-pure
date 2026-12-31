@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-#[cfg(feature = "__libhdf5-1.10")]
-use hdf5_pure::LinkKind;
 use hdf5_pure::{Error, File, FormatError};
+#[cfg(feature = "__libhdf5-1.10")]
+use hdf5_pure::{ExternalLink, LinkTarget, SoftLink};
 use libhdf5::{MajorErrorCode, MinorErrorCode};
 use rstest::rstest;
 use test_util_hdf5::native::soft_link::GroupFormat;
@@ -294,21 +294,16 @@ fn links_match_libhdf5(
     let path = dir.path().join("links.h5");
     format.generate(&path);
     let reference = libhdf5::File::open(&path).unwrap();
-    let mut expected: Vec<(String, LinkKind)> = native_links(&reference, group)
+    let mut expected: Vec<(String, LinkTarget)> = native_links(&reference, group)
         .into_iter()
         .map(|(name, link)| {
             let kind = match link {
-                NativeLink::Hard { .. } => LinkKind::Hard,
-                NativeLink::Soft { target } => LinkKind::Soft {
-                    target_path: target,
-                },
+                NativeLink::Hard { .. } => LinkTarget::Hard,
+                NativeLink::Soft { target } => LinkTarget::Soft(SoftLink::new(&target).unwrap()),
                 NativeLink::External {
                     filename,
                     object_path,
-                } => LinkKind::External {
-                    filename,
-                    object_path,
-                },
+                } => LinkTarget::External(ExternalLink::new(&filename, &object_path).unwrap()),
             };
             (name, kind)
         })
@@ -316,13 +311,18 @@ fn links_match_libhdf5(
     drop(reference);
 
     let file = backend.open(&path);
-    let mut links: Vec<(String, LinkKind)> = file
+    let mut links: Vec<(String, LinkTarget)> = file
         .group(group)
         .unwrap()
         .links()
         .unwrap()
         .iter()
-        .map(|link| (link.name().to_owned(), link.kind().clone()))
+        .map(|link| {
+            (
+                link.name().as_str().unwrap().to_owned(),
+                link.target().clone(),
+            )
+        })
         .collect();
     expected.sort_by(|(left, _), (right, _)| left.cmp(right));
     links.sort_by(|(left, _), (right, _)| left.cmp(right));

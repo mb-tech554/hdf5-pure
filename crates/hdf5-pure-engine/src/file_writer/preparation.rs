@@ -47,8 +47,8 @@ use crate::dataset_request::{
 use crate::error::FormatError;
 use crate::filter_pipeline::RetainedFilterPipeline;
 use crate::libver::LibVer;
-use crate::object_path::LinkNameBuf;
 use crate::object_path::ObjectTarget;
+use crate::object_path::PathComponentBuf;
 use crate::type_builders::{AttributeSpecs, DatasetBuilder, HeapLocation, SharedHeapCollections};
 
 use super::HeaderOptions;
@@ -62,7 +62,7 @@ use super::layout::DataMeasure;
 pub(super) struct PreparedDataset {
     widths: FormatWidths,
     /// Link name in the owning group.
-    pub(super) name: LinkNameBuf,
+    pub(super) name: PathComponentBuf,
     dt: Datatype,
     /// The size of one stored element at the destination file's address width.
     element_size: NonZeroU32,
@@ -147,7 +147,7 @@ impl PreparedDataset {
             mut storage,
             attribute_specs,
         } = DatasetRequest::parse(widths.lengths, db)?.into_whole_file()?;
-        let attr_committed_datatype_targets = attribute_specs.committed_datatype_targets();
+        let attr_committed_datatype_targets = attribute_specs.committed_datatype_targets()?;
         let DatasetMetadata {
             dt,
             element_size: canonical_element_size,
@@ -1368,7 +1368,7 @@ impl PreparedAttributes {
         attribute_request::prepare_attribute_widths(widths, &mut messages)?;
         Ok(Self {
             messages,
-            committed_datatype_targets: specs.committed_datatype_targets(),
+            committed_datatype_targets: specs.committed_datatype_targets()?,
             heaps: VlPatch::add_strings(specs, attr_heap)?,
         })
     }

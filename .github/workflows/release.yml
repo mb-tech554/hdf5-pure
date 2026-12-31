@@ -45,12 +45,9 @@ jobs:
         run: rustup toolchain install
 
       - name: Install tools
-        uses: $/.github/actions/install-tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
         with:
           tools: just cargo-semver-checks
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Authenticate with crates.io
         id: crates-io

@@ -1116,9 +1116,10 @@ pub enum FormatError {
     InvalidLinkInfoFlags(u8),
     /// Invalid Link Info message version.
     InvalidLinkInfoVersion(u8),
-    /// A name a builder was given for a dataset, a group, or a committed datatype is not a
-    /// component of an object path: the empty name, `.`, or a name holding `/`. The object
-    /// under such a link has no path, and the write reports the name it rejects.
+    /// A link name is empty, equals `.`, or contains a NUL byte or `/`.
+    ///
+    /// Returned by [`LinkName::new`](crate::LinkName::new) and by builders and link writers
+    /// that require one component of an object path. Contains the rejected name.
     InvalidLinkName(String),
     /// A Link message's name is empty, is `.`, or contains a NUL or slash.
     ///
@@ -3173,7 +3174,7 @@ impl fmt::Display for FormatError {
                 write!(
                     f,
                     "invalid link name {name:?}: a link name is one component of an object \
-                     path, so it is not empty, is not \".\" and holds no \"/\""
+                     path, so it is not empty, is not \".\", and contains neither NUL nor \"/\""
                 )
             }
             Self::ConflictingDatasetStorage => {

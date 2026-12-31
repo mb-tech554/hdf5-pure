@@ -20,7 +20,7 @@ use crate::chunked_write::{self, FilterSpec, PartialEdgeFiltering, StorageAlloca
 use crate::dataset_request::ValueOverwrite;
 use crate::error::Error;
 use crate::layout_info::{ChunkIndex, ContiguousStorage, Layout};
-use crate::object_path::{LinkNameBuf, ObjectPathBuf};
+use crate::object_path::{ObjectPathBuf, PathComponentBuf};
 use crate::source::OriginalSource as _;
 
 mod identity;
@@ -43,7 +43,7 @@ impl WriteEngine {
         let result = f(self);
         self.staging_batch = outer;
         if result.is_err() {
-            self.staged.rewind(mark);
+            self.staged.rewind(&mark);
         }
         result
     }
@@ -235,7 +235,7 @@ impl WriteEngine {
             .deletes
             .iter()
             .filter_map(|d| d.name_under(parent))
-            .map(LinkNameBuf::as_str)
+            .map(PathComponentBuf::as_str)
             .collect();
 
         let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -599,7 +599,7 @@ impl StagedEdits {
     /// Existing staged records must remain unchanged between the mark and rollback.
     /// [`WriteEngine::refuse_mid_batch`] enforces this for pending dataset appends and
     /// discards.
-    fn rewind(&mut self, mark: StagedMark) {
+    fn rewind(&mut self, mark: &StagedMark) {
         for i in mark.datasets..self.datasets.len() {
             let key = {
                 let staged = &self.datasets[i];
@@ -626,7 +626,7 @@ impl StagedEdits {
             deletes,
             copies,
             cross_copies,
-        } = mark;
+        } = *mark;
         self.datasets.truncate(datasets);
         self.writes.truncate(writes);
         self.appends.truncate(appends);

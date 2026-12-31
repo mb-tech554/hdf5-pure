@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
 use hdf5_pure_core::AttrValue;
+use hdf5_pure_core::Link;
 use hdf5_pure_core::MessageType;
 use hdf5_pure_core::PhysicalAddress;
 use hdf5_pure_core::Superblock;
@@ -50,7 +51,7 @@ use crate::edit::StagedObject;
 use crate::edit::WriteEngine;
 use crate::error::{Error, FormatError};
 use crate::file_writer::source::AttributeReconstruction;
-use crate::object_path::{LinkName, ObjectPath, ObjectPathBuf};
+use crate::object_path::{ObjectPath, ObjectPathBuf, PathComponent};
 use crate::source::OpenedSource;
 use crate::source::OriginalSource as _;
 use crate::source::SourceReader;
@@ -233,7 +234,7 @@ impl<'a> ReadSection<'a> {
     pub(super) fn find_child(
         &self,
         group_address: u64,
-        name: LinkName<'_>,
+        name: PathComponent<'_>,
     ) -> Result<ChildLookup, FormatError> {
         let k = group_v1::group_leaf_node_k(self.superblock);
         let physical = self.source.physical_view();
@@ -274,10 +275,7 @@ impl<'a> ReadSection<'a> {
     }
 
     /// Returns every link in the group `header` describes, in storage order.
-    pub(super) fn group_links(
-        &self,
-        header: &ObjectHeader,
-    ) -> Result<Vec<group_v2::GroupLink>, FormatError> {
+    pub(super) fn group_links(&self, header: &ObjectHeader) -> Result<Vec<Link>, FormatError> {
         let k = group_v1::group_leaf_node_k(self.superblock);
         let physical = self.source.physical_view();
         match physical.resident() {
@@ -456,7 +454,7 @@ impl<'a> ReadSection<'a> {
 
     pub(super) fn read_elements(
         &self,
-        spec: RawReadSpec<'_>,
+        spec: &RawReadSpec<'_>,
         cache: &ChunkCache,
     ) -> Result<Vec<u8>, FormatError> {
         let physical = self.source.physical_view();

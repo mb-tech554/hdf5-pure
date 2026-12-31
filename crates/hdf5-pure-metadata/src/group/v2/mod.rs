@@ -9,8 +9,6 @@ pub mod storage;
 pub use self::resolve::ChildLookup;
 pub use self::resolve::ChildTarget;
 pub use self::resolve::GroupEntryProjection;
-pub use self::resolve::GroupLink;
-pub use self::resolve::NamedLinkTarget;
 pub use self::resolve::ResolveError;
 pub use self::resolve::collect_dense_group_index_storage_extents;
 pub use self::resolve::find_child_target;

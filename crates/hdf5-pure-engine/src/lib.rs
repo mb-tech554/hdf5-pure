@@ -40,7 +40,6 @@ mod free_space_manager;
 mod image;
 mod layout_info;
 mod libver;
-mod link;
 mod link_phase_change;
 #[cfg(feature = "ndarray")]
 mod ndarray_support;
@@ -115,8 +114,6 @@ pub use layout_info::FilterDisposition;
 pub use layout_info::FilterParameters;
 pub use layout_info::Layout;
 pub use libver::LibVer;
-pub use link::Link;
-pub use link::LinkKind;
 pub use link_phase_change::CompactReversion;
 pub use link_phase_change::LinkPhaseChange;
 pub use link_phase_change::LinkPhaseChangeBuilder;

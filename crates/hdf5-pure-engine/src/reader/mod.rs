@@ -14,8 +14,10 @@ use core::ops::{Range, RangeBounds};
 use hdf5_pure_core::__private::DataspaceExt as _;
 use hdf5_pure_core::__private::ElementCount;
 use hdf5_pure_core::__private::ReadAt;
+use hdf5_pure_core::__private::link_from_parts;
 use hdf5_pure_core::AttrValue;
 use hdf5_pure_core::BaseAddress;
+use hdf5_pure_core::CharacterSet;
 use hdf5_pure_core::Dataspace;
 use hdf5_pure_core::Datatype;
 #[cfg(test)]
@@ -29,6 +31,9 @@ use hdf5_pure_core::FilterId;
 use hdf5_pure_core::FixedPointType;
 use hdf5_pure_core::H5Compound;
 use hdf5_pure_core::Hyperslab;
+use hdf5_pure_core::Link;
+use hdf5_pure_core::LinkName;
+use hdf5_pure_core::LinkTarget;
 use hdf5_pure_core::MaxExtent;
 use hdf5_pure_core::MessageType;
 #[cfg(not(feature = "std"))]
@@ -73,8 +78,6 @@ use hdf5_pure_metadata::__private::ImageBounds;
 use hdf5_pure_metadata::__private::ImageFormat;
 use hdf5_pure_metadata::__private::ObjectId;
 use hdf5_pure_metadata::__private::OpeningMetadata;
-#[cfg(feature = "fs")]
-use hdf5_pure_metadata::__private::SharedTableSummary;
 use hdf5_pure_metadata::__private::chunk_index::ChunkFiltering;
 use hdf5_pure_metadata::__private::group::v1 as group_v1;
 use hdf5_pure_metadata::__private::group::v1::GroupEntry;
@@ -129,11 +132,8 @@ use crate::layout_info::{
     Chunk, ChunkExt as _, ChunkIndex, ChunkIndexExt as _, ContiguousStorage, Filter, Layout,
 };
 use crate::libver::LibVer;
-use crate::link::Link;
-#[cfg(doc)]
-use crate::link::LinkKind;
 use crate::link_phase_change::LinkPhaseChangeExt as _;
-use crate::object_path::{LinkName, LinkNameBuf, ObjectPath, ObjectPathBuf};
+use crate::object_path::{ObjectPath, ObjectPathBuf, PathComponent, PathComponentBuf};
 #[cfg(not(feature = "std"))]
 use crate::source::BytesSource;
 use crate::source::MetadataCacheConfig;
@@ -1206,7 +1206,7 @@ impl FileInner {
             OpenIntent::Read(properties.write_mark_policy),
             target,
         )?;
-        Ok(Self::from_parts(
+        Self::from_parts(
             backend,
             access_mode,
             superblock,
@@ -1214,7 +1214,7 @@ impl FileInner {
             opened,
             None,
             properties,
-        ))
+        )
     }
 
     /// Open an HDF5 file from an in-memory byte vector.
@@ -1233,7 +1233,7 @@ impl FileInner {
         let backend = Backend::InMemory(data);
         #[cfg(not(feature = "std"))]
         let backend = Backend::InMemory(Arc::new(data));
-        Ok(Self::from_parts(
+        Self::from_parts(
             backend,
             AccessMode::ReadOnly,
             superblock,
@@ -1241,7 +1241,7 @@ impl FileInner {
             opened,
             None,
             properties,
-        ))
+        )
     }
 
     /// Wraps an existing [`WriteEngine`] with a fresh extension-metadata read.
@@ -1258,12 +1258,13 @@ impl FileInner {
         Self::from_opening_session(OpeningSession::from_engine(session), properties)
     }
 
-    /// Constructs a reader after configuring the opening session and consuming current metadata.
+    /// Constructs a reader after configuring the opening session and reading opening metadata.
     ///
     /// # Errors
     ///
-    /// Returns configuration errors from [`OpeningSession::into_reader_parts`] or address
-    /// errors from [`ImageBounds::reconcile`].
+    /// Returns configuration and shared-message errors from [`OpeningSession::into_reader_parts`],
+    /// address errors from [`ImageBounds::reconcile`], or extension-read errors from
+    /// [`Self::from_parts`].
     #[cfg(any(feature = "fs", test))]
     fn from_opening_session(
         opening: OpeningSession,
@@ -1282,7 +1283,7 @@ impl FileInner {
             superblock.eof_address().get(),
             session.address_map().effective_base().get(),
         )?;
-        Ok(Self::from_parts(
+        Self::from_parts(
             Backend::Edit(Box::new(session)),
             AccessMode::ReadWrite,
             superblock,
@@ -1290,7 +1291,7 @@ impl FileInner {
             opened,
             extension,
             properties,
-        ))
+        )
     }
 
     const fn is_immutable_read_only(&self) -> bool {
@@ -1515,9 +1516,7 @@ impl FileInner {
         Ok((superblock, widths, opened))
     }
 
-    /// Constructs shared file state with a prepared table or a fresh best-effort table read.
-    ///
-    /// An unreadable extension, message, or shared-message table is represented by an absent table.
+    /// Constructs shared file state from a prepared shared-message table or reads it from the superblock extension.
     fn from_parts(
         backend: Backend,
         access_mode: AccessMode,
@@ -1526,7 +1525,7 @@ impl FileInner {
         opened: ImageBounds,
         extension: Option<OpeningMetadata>,
         access_properties: FileAccessProperties,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let backend_kind = backend.kind();
         let swmr_write = match &backend {
             Backend::Edit(engine) => engine.is_swmr(),
@@ -1552,9 +1551,9 @@ impl FileInner {
         };
         file.sohm_table = match extension {
             Some(extension) => extension.into_table(),
-            None => file.read_sohm_table(),
+            None => file.read_sohm_table()?,
         };
-        file
+        Ok(file)
     }
 
     /// Parses the File Space Info message from the superblock extension, or returns `None` if the
@@ -1590,53 +1589,18 @@ impl FileInner {
         })
     }
 
-    /// Reads the shared-message master table declared in the superblock extension.
-    ///
-    /// On a SWMR backend, retries checksum mismatches while reading the extension and table.
-    /// Returns `None` if the extension, message, or table cannot be read. The caller can read
-    /// objects with inline metadata when the shared-message table is unavailable.
-    fn read_sohm_table(&self) -> Option<Box<hdf5_pure_format::__private::SohmTable>> {
-        match self.backend_kind {
-            #[cfg(feature = "fs")]
-            BackendKind::Swmr => self
-                .try_with_read_section(|section| {
-                    let physical = section.source().physical_view();
-                    let widths = physical.widths();
-                    let Some(address) = self
-                        .superblock
-                        .superblock_extension_address()
-                        .filter(|address| !address.is_undefined(widths.offsets))
-                    else {
-                        return Ok(None);
-                    };
-                    let address = physical.address_map().to_physical(address)?;
-                    let Some(message) =
-                        SharedTableSummary::read(physical, self.access_mode, address)?
-                            .into_message()?
-                    else {
-                        return Ok(None);
-                    };
-                    Ok(Some(Box::new(
-                        hdf5_pure_format::__private::SohmTable::read_from_source(
-                            &physical.stored(),
-                            &message,
-                            widths.offsets,
-                        )?,
-                    )))
-                })
-                .ok()
-                .flatten(),
-            _ => self
-                .with_open_read_section(|section| {
-                    OpeningMetadata::read(
-                        section.source().physical_view(),
-                        self.access_mode,
-                        &self.superblock,
-                    )
-                    .into_table()
-                })
-                .flatten(),
-        }
+    /// Reads the shared-message master table from the superblock extension, retrying checksum mismatches on a SWMR backend.
+    fn read_sohm_table(
+        &self,
+    ) -> Result<Option<Box<hdf5_pure_format::__private::SohmTable>>, Error> {
+        self.try_with_read_section(|section| {
+            Ok(OpeningMetadata::read(
+                section.source().physical_view(),
+                self.access_mode,
+                &self.superblock,
+            )?
+            .into_table())
+        })
     }
 
     /// Returns the access properties this file was opened with.
@@ -1912,8 +1876,11 @@ impl File {
     ///
     /// Returns [`FormatError::TruncatedFile`] through [`Error::Format`] if [`Source::len`] is less
     /// than the recorded EOF after relocation. Bytes after that position are permitted.
-    /// Returns [`Error::FileMarkedInUse`] if the version-3 superblock's status flags mark the image
-    /// as open for writing.
+    /// Returns [`FormatError::Source`] through [`Error::Format`] if reading the source fails,
+    /// [`Error::Format`] if the superblock, superblock extension, or shared-message table is
+    /// malformed or includes an unsupported must-understand message, and
+    /// [`Error::FileMarkedInUse`] if the version-3 superblock's status flags mark the image as
+    /// open for writing.
     ///
     /// # Examples
     ///
@@ -1977,6 +1944,8 @@ impl File {
     ///
     /// Returns [`FormatError::TruncatedFile`] through [`Error::Format`] if `data` is shorter than
     /// the recorded EOF after relocation. Bytes after that position are permitted.
+    /// Returns [`Error::Format`] if the superblock, superblock extension, or shared-message table
+    /// is malformed or includes an unsupported must-understand message.
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, Error> {
         Ok(Self {
             inner: Shared::new(FileInner::from_bytes(data)?),
@@ -2230,14 +2199,16 @@ impl File {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ReadOnly`] if this file is read-only. The [`commit`](Self::commit) that
+    /// Returns [`Error::ReadOnly`] if this file is read-only, or [`Error::Format`] with
+    /// [`FormatError::InvalidLinkName`] if any component of `src` or `dst` contains a NUL byte.
+    /// The [`commit`](Self::commit) that
     /// applies the copy returns [`Error::EditUnsupported`] if the source reaches one object through
     /// more than one hard link, as an alias or a cycle does, or if a copied group contains a
     /// user-defined link, and [`Error::TraversalLimitExceeded`] if it reaches more objects or hard
     /// links than a copy reads.
     pub fn copy(&self, src: &str, dst: &str) -> Result<(), Error> {
         self.with_edit_session(Change::Relocating, |session| {
-            session.copy(&ObjectPathBuf::parse(src), &ObjectPathBuf::parse(dst))
+            session.copy(&ObjectPathBuf::parse(src)?, &ObjectPathBuf::parse(dst)?)
         })
     }
 
@@ -2260,6 +2231,8 @@ impl File {
     ///
     /// Returns [`Error::ReadOnly`] if this file is read-only, [`Error::FileClosed`] if this file
     /// has been closed, and [`Error::SwmrStagedUnsupported`] if this file is a SWMR writer.
+    /// Returns [`Error::Format`] with [`FormatError::InvalidLinkName`] if any component of `src`
+    /// or `dst` contains a NUL byte.
     /// Returns [`Error::EditUnsupported`] if `source` has a userblock, has different file
     /// widths, or uses source storage that cannot be reproduced, if traversing the source subtree
     /// reaches one object through more than one hard link (as an alias or a cycle does), if
@@ -2268,8 +2241,8 @@ impl File {
     /// hard links than a copy reads. Propagates source-read and preparation errors.
     pub fn copy_from(&self, source: &Self, src: &str, dst: &str) -> Result<(), Error> {
         self.inner.check_staged_writable()?;
-        let src = ObjectPathBuf::parse(src);
-        let dst = ObjectPathBuf::parse(dst);
+        let src = ObjectPathBuf::parse(src)?;
+        let dst = ObjectPathBuf::parse(dst)?;
         let tree = source.with_opened_source_and_superblock(|opened, superblock| {
             WriteEngine::prepare_copy_from(
                 self.inner.widths(),
@@ -2530,6 +2503,8 @@ impl File {
     ///
     /// # Errors
     ///
+    /// Returns [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte.
+    ///
     /// Returns [`Error::NotADataset`] if the path names something that is not a
     /// dataset. Every intermediate component must be a group: if `a/b` is a dataset,
     /// resolving `a/b/c` returns [`Error::NotAGroup`] with `"a/b"`. Missing components and
@@ -2559,7 +2534,7 @@ impl File {
         properties: DatasetAccessProperties,
     ) -> Result<Dataset, Error> {
         let chunk_cache = properties.resolved_chunk_cache(self.inner.access_properties.chunk_cache);
-        let path = ObjectPathBuf::parse(path);
+        let path = ObjectPathBuf::parse(path)?;
         let found = self.inner.try_with_read_section(|section| {
             section.find_object(Some(&path), || section.resolve_path(&path.as_path()))
         })?;
@@ -2597,6 +2572,8 @@ impl File {
     ///
     /// # Errors
     ///
+    /// Returns [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte.
+    ///
     /// Returns [`Error::NotAGroup`] if the path identifies an object that is not a
     /// group, and [`FormatError::PathNotFound`] if it identifies nothing.
     ///
@@ -2608,7 +2585,7 @@ impl File {
     /// [`FormatError::SoftLinkTraversalLimit`] if resolution would follow more than 64 soft
     /// links, and [`FormatError::ExternalLinkUnsupported`] for an external target.
     pub fn group(&self, path: &str) -> Result<Group, Error> {
-        let path = ObjectPathBuf::parse(path);
+        let path = ObjectPathBuf::parse(path)?;
         let found = self.inner.try_with_read_section(|section| {
             section.find_object(Some(&path), || section.resolve_path(&path.as_path()))
         })?;
@@ -2633,12 +2610,15 @@ impl File {
     /// Refreshes the file's length, superblock, and metadata cache to observe data appended by a
     /// concurrent writer.
     ///
-    /// Uses positioned I/O to query the updated file length and re-validate the superblock
-    /// without re-reading dataset storage. Invalidates cached metadata entries on success, and
-    /// preserves the previous superblock, length, and metadata cache if refreshing fails.
-    /// Transient superblock parse failures while a writer flushes are retried a bounded number of
-    /// times. With a version-3 superblock, the physical file may be shorter than the recorded EOF
-    /// while the writer extends it. Obtain new [`Dataset`] and [`Group`] handles after refreshing.
+    /// Uses positioned I/O to query the updated file length, re-validate the superblock, and
+    /// reload any superblock extension and shared-message table without re-reading dataset storage.
+    /// Invalidates cached metadata entries on success, and preserves the previous superblock,
+    /// length, shared-message table, and metadata cache if refreshing fails.
+    /// Retries transient superblock parse failures and extension or shared-message table checksum
+    /// mismatches a bounded number of times, and returns non-checksum extension or table errors
+    /// on the first attempt. With a version-3 superblock, the physical file may be shorter than
+    /// the recorded EOF while the writer extends it. Obtain new [`Dataset`] and [`Group`] handles
+    /// after refreshing.
     ///
     /// # Errors
     ///
@@ -2648,7 +2628,8 @@ impl File {
     /// Returns [`Error::HandlesOutstanding`] if an owned object handle or a clone of this file
     /// is alive.
     /// Returns `Error::Io` if querying the file's length fails, or [`Error::Format`] if
-    /// superblock validation fails across all attempts.
+    /// superblock validation or checksum verification fails across all attempts or if reading the
+    /// superblock extension or shared-message table fails.
     pub fn refresh(&mut self) -> Result<(), Error> {
         #[cfg(feature = "fs")]
         {
@@ -3567,8 +3548,9 @@ impl StagedGroup<'_> {
     /// `path` may have several components, which stages a group under this one, or begin with
     /// `/`, which stages it from the root group, both on the terms
     /// [`Group::create_group`] sets out. If `path` has no link name, such as `""`, `"."`, or
-    /// `"/"`, the enclosing [`Group::create_group_with`] call returns [`Error::EditUnsupported`]
-    /// and rolls back everything staged in the closure.
+    /// `"/"`, or if any component contains a NUL byte, the enclosing [`Group::create_group_with`]
+    /// call returns [`Error::EditUnsupported`] or [`FormatError::InvalidLinkName`] and rolls back
+    /// everything staged in the closure.
     ///
     /// To configure it in the same commit, use
     /// [`create_group_with`](Self::create_group_with). To get a [`Group`] handle
@@ -3581,16 +3563,20 @@ impl StagedGroup<'_> {
     /// Stages a subgroup of this group, configured through `build`.
     ///
     /// `path` follows the rules of [`create_group`](Self::create_group). If `path` has no link
-    /// name, `build` is not called, and the enclosing [`Group::create_group_with`] call returns
-    /// [`Error::EditUnsupported`] and rolls back everything staged in the closure.
+    /// name or any component contains a NUL byte, `build` is not called, and the enclosing
+    /// [`Group::create_group_with`] call returns [`Error::EditUnsupported`] or
+    /// [`FormatError::InvalidLinkName`] and rolls back everything staged in the closure.
     pub fn create_group_with(
         &mut self,
         path: &str,
         build: impl FnOnce(&mut StagedGroup<'_>),
     ) -> &mut Self {
-        let Some(child) = self.child_path(path) else {
-            self.ops.push(StagedOp::MissingLinkName);
-            return self;
+        let child = match self.child_path(path) {
+            Ok(child) => child,
+            Err(error) => {
+                self.ops.push(StagedOp::InvalidPath(error));
+                return self;
+            }
         };
         self.ops.push(StagedOp::CreateGroup(child.clone()));
         let mut staged = StagedGroup {
@@ -3604,16 +3590,20 @@ impl StagedGroup<'_> {
     /// Stages a dataset in this group, configured through `build`.
     ///
     /// `path` follows the rules of [`create_group`](Self::create_group). If `path` has no link
-    /// name, `build` is not called, and the enclosing [`Group::create_group_with`] call returns
-    /// [`Error::EditUnsupported`] and rolls back everything staged in the closure.
+    /// name or any component contains a NUL byte, `build` is not called, and the enclosing
+    /// [`Group::create_group_with`] call returns [`Error::EditUnsupported`] or
+    /// [`FormatError::InvalidLinkName`] and rolls back everything staged in the closure.
     pub fn create_dataset(
         &mut self,
         path: &str,
         build: impl FnOnce(&mut DatasetBuilder),
     ) -> &mut Self {
-        let Some(child) = self.child_path(path) else {
-            self.ops.push(StagedOp::MissingLinkName);
-            return self;
+        let child = match self.child_path(path) {
+            Ok(child) => child,
+            Err(error) => {
+                self.ops.push(StagedOp::InvalidPath(error));
+                return self;
+            }
         };
         let mut builder = DatasetBuilder::new(path);
         build(&mut builder);
@@ -3624,12 +3614,12 @@ impl StagedGroup<'_> {
         self
     }
 
-    fn child_path(&self, path: &str) -> Option<ObjectPathBuf> {
-        let relative = ObjectPath::parse(path);
+    fn child_path(&self, path: &str) -> Result<ObjectPathBuf, Error> {
+        let relative = ObjectPath::parse(path)?;
         if relative.components().is_empty() {
-            return None;
+            return Err(Error::EditUnsupported(NO_LINK_TO_WRITE));
         }
-        Some(self.path.join_path(&relative))
+        Ok(self.path.join_path(&relative))
     }
 }
 
@@ -3655,7 +3645,7 @@ enum StagedOp {
         builder: Box<DatasetBuilder>,
     },
     CreateGroup(ObjectPathBuf),
-    MissingLinkName,
+    InvalidPath(Error),
     SetGroupAttr {
         path: ObjectPathBuf,
         name: String,
@@ -3677,7 +3667,7 @@ impl StagedOp {
                 session.create_group(&path)?;
                 Ok(())
             }
-            Self::MissingLinkName => Err(Error::EditUnsupported(NO_LINK_TO_WRITE)),
+            Self::InvalidPath(error) => Err(error),
             Self::SetGroupAttr { path, name, value } => session.set_group_attr(&path, &name, value),
         }
     }
@@ -3846,7 +3836,7 @@ impl Group {
         })
     }
 
-    /// Returns every link in this group, with its name and its [`LinkKind`].
+    /// Returns every link in this group, with its name and its [`LinkTarget`].
     ///
     /// Reports the soft, external, and user-defined links that [`datasets`](Self::datasets),
     /// [`groups`](Self::groups), and [`named_datatypes`](Self::named_datatypes) skip. Follows no
@@ -3855,28 +3845,28 @@ impl Group {
     ///
     /// Links arrive in the order the group stores them. Sort by [`Link::creation_order`] for
     /// creation order in a group that tracks it. Each object this session has staged and not yet
-    /// committed follows as a [`LinkKind::Hard`] link, and a staged replacement takes the place of
+    /// committed follows as a [`LinkTarget::Hard`] link, and a staged replacement takes the place of
     /// the stored link of that name.
     ///
     /// # Errors
     ///
     /// Returns [`Error::CreationDiscarded`] if this handle's staged creation was discarded,
     /// [`Error::StaleHandle`] if this handle was reached by object reference and invalidated, or
-    /// [`Error::Format`] if this group's links cannot be parsed, with
-    /// [`FormatError::InvalidSoftLinkEncoding`] for a soft target that is not UTF-8.
+    /// [`Error::Format`] if this group's links cannot be parsed.
     ///
     /// # Examples
     ///
     /// ```
-    /// use hdf5_pure_engine::{File, FileBuilder, LinkKind};
+    /// use hdf5_pure_core::LinkTarget;
+    /// use hdf5_pure_engine::{File, FileBuilder};
     ///
     /// let mut builder = FileBuilder::new();
     /// builder.create_dataset("signal").with_data(&[1.0, 2.0]);
     /// let file = File::from_bytes(builder.finish()?)?;
     /// let links = file.root().links()?;
     /// assert_eq!(links.len(), 1);
-    /// assert_eq!(links[0].name(), "signal");
-    /// assert_eq!(links[0].kind(), &LinkKind::Hard);
+    /// assert_eq!(links[0].name().as_str(), Ok("signal"));
+    /// assert_eq!(links[0].target(), &LinkTarget::Hard);
     /// # Ok::<(), hdf5_pure_engine::Error>(())
     /// ```
     pub fn links(&self) -> Result<Vec<Link>, Error> {
@@ -3887,15 +3877,28 @@ impl Group {
                 Err(error) => return Err(error),
             };
             let mut staged = self.staged_children_in(section, address);
-            links.retain(|link| !superseded(&staged, &link.name));
-            staged.retain(|child| {
-                child.replaces_link || !links.iter().any(|link| link.name == child.name)
+            links.retain(|link| {
+                !link
+                    .name()
+                    .as_str()
+                    .is_ok_and(|name| superseded(&staged, name))
             });
-            Ok(links
-                .into_iter()
-                .map(Link::from)
-                .chain(staged.into_iter().map(|child| Link::staged(child.name)))
-                .collect())
+            staged.retain(|child| {
+                child.replaces_link
+                    || !links
+                        .iter()
+                        .any(|link| link.name().as_bytes() == child.name.as_bytes())
+            });
+            for child in staged {
+                // The commit writes the link with the ASCII character set.
+                links.push(link_from_parts(
+                    LinkName::new(&child.name)?,
+                    LinkTarget::Hard,
+                    None,
+                    CharacterSet::Ascii,
+                ));
+            }
+            Ok(links)
         })
     }
 
@@ -3993,8 +3996,8 @@ impl Group {
         Ok(members.into_iter().map(move |(name, member)| {
             let dataset = match member {
                 Member::Stored((at, header)) => {
-                    let path =
-                        LinkName::new(&name).and_then(|leaf| child_path_of(parent.as_ref(), leaf));
+                    let path = PathComponent::new(&name)
+                        .and_then(|leaf| child_path_of(parent.as_ref(), leaf));
                     Dataset::new(Shared::clone(&file), at, header, chunk_cache, path)
                 }
                 Member::Staged(staged) => Dataset::pending(
@@ -4035,7 +4038,8 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::PathNotFound`] if a component of `path` is missing or identifies a
+    /// Returns [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte,
+    /// [`FormatError::PathNotFound`] if a component of `path` is missing or identifies a
     /// user-defined link, [`Error::NotAGroup`] if an object along the way is not a group, and
     /// [`Error::NotANamedDatatype`] if `path` identifies a staged creation or an object of another
     /// kind, as `H5Topen` rejects one.
@@ -4060,7 +4064,8 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::PathNotFound`], [`Error::NotAGroup`], [`Error::NotANamedDatatype`],
+    /// Returns [`FormatError::InvalidLinkName`], [`FormatError::PathNotFound`],
+    /// [`Error::NotAGroup`], [`Error::NotANamedDatatype`],
     /// and [`Error::CreationDiscarded`] on the terms [`named_datatype`](Self::named_datatype) sets
     /// out, and [`FormatError::UnexpectedEof`] for an Object Reference Count message too short to
     /// hold its count.
@@ -4082,7 +4087,7 @@ impl Group {
         path: &str,
         mut read: impl FnMut(&ReadSection<'_>, &ObjectHeader) -> Result<R, Error>,
     ) -> Result<R, Error> {
-        let relative = ObjectPath::parse(path);
+        let relative = ObjectPath::parse(path)?;
         let child = self.child_path(&relative);
         self.file.try_with_read_section(|section| {
             self.require_creation_in(section)?;
@@ -4165,8 +4170,8 @@ impl Group {
         Ok(members.into_iter().map(move |(name, member)| {
             let group = match member {
                 Member::Stored(at) => {
-                    let path =
-                        LinkName::new(&name).and_then(|leaf| child_path_of(parent.as_ref(), leaf));
+                    let path = PathComponent::new(&name)
+                        .and_then(|leaf| child_path_of(parent.as_ref(), leaf));
                     Self::new(Shared::clone(&file), at, path)
                 }
                 Member::Staged(staged) => {
@@ -4287,7 +4292,8 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::PathNotFound`] if a component of `path` is missing or identifies a
+    /// Returns [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte,
+    /// [`FormatError::PathNotFound`] if a component of `path` is missing or identifies a
     /// user-defined link, [`Error::NotADataset`] if `path` identifies an object that is not a
     /// dataset, and [`Error::NotAGroup`] if an object along the way is not a group. Paths in these
     /// errors are relative to the root group, except through an object-reference handle, which has
@@ -4311,7 +4317,8 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::PathNotFound`], [`Error::NotADataset`], [`Error::NotAGroup`], and
+    /// Returns [`FormatError::InvalidLinkName`], [`FormatError::PathNotFound`],
+    /// [`Error::NotADataset`], [`Error::NotAGroup`], and
     /// [`Error::CreationDiscarded`] on the terms [`dataset`](Self::dataset) sets out.
     pub fn dataset_with_options(
         &self,
@@ -4319,7 +4326,7 @@ impl Group {
         properties: DatasetAccessProperties,
     ) -> Result<Dataset, Error> {
         let chunk_cache = properties.resolved_chunk_cache(self.file.access_properties.chunk_cache);
-        let relative = ObjectPath::parse(path);
+        let relative = ObjectPath::parse(path)?;
         let child = self.child_path(&relative);
         match self.find_object_at(child.as_ref(), &relative)? {
             FoundObject::Staged {
@@ -4355,6 +4362,8 @@ impl Group {
     ///
     /// # Errors
     ///
+    /// Returns [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte.
+    ///
     /// Returns [`Error::NotAGroup`] if `path` identifies an object that is not a group, the way
     /// [`dataset`](Self::dataset) returns [`Error::NotADataset`] for the mirror case, and
     /// [`FormatError::PathNotFound`] if a component of `path` is missing or identifies a
@@ -4367,7 +4376,7 @@ impl Group {
     /// Returns [`Error::CreationDiscarded`] if this handle's staged creation was discarded, also for
     /// an absolute `path`.
     pub fn group(&self, path: &str) -> Result<Self, Error> {
-        let relative = ObjectPath::parse(path);
+        let relative = ObjectPath::parse(path)?;
         let child = self.child_path(&relative);
         match self.find_object_at(child.as_ref(), &relative)? {
             FoundObject::Staged {
@@ -4553,7 +4562,8 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`set_attr`](Self::set_attr), checked for `path`, and
+    /// Returns the errors of [`set_attr`](Self::set_attr), checked for `path`,
+    /// [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte, and
     /// [`Error::EditUnsupported`] if `path` has no link name or its name is taken by an existing
     /// link or a staged dataset.
     pub fn create_group(&self, path: &str) -> Result<Self, Error> {
@@ -4579,7 +4589,8 @@ impl Group {
     /// called, or until the handle is dropped after [`File::close_weak`].
     ///
     /// Requires a read-write file (`File::open_rw`), else
-    /// [`Error::ReadOnly`]. Paths without a link name and name collisions are rejected on
+    /// [`Error::ReadOnly`]. Paths without a link name, paths containing NUL bytes, and name
+    /// collisions are rejected on
     /// [`create_group`](Self::create_group)'s terms, for the group this creates
     /// and for everything the closure stages under it.
     ///
@@ -4671,6 +4682,12 @@ impl Group {
     ///
     /// # Errors
     ///
+    /// Returns the errors of [`create_group`](Self::create_group).
+    ///
+    /// Returns [`Error::Format`] with [`FormatError::InvalidLinkName`] if any component of a path
+    /// passed to [`DatasetBuilder::with_committed_datatype`],
+    /// [`DatasetBuilder::with_path_references`], or [`DatasetBuilder::set_attr_committed`]
+    /// contains a NUL byte.
     /// Returns [`Error::Format`] with [`FormatError::DatasetReferenceTargetMismatch`] if `build`
     /// stages [path references](DatasetBuilder::with_path_references) at positions other than
     /// those of the object references in the datatype it sets. Returns [`Error::Format`] with
@@ -4763,7 +4780,8 @@ impl Group {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`set_attr`](Self::set_attr), checked for `path`, and
+    /// Returns the errors of [`set_attr`](Self::set_attr), checked for `path`,
+    /// [`FormatError::InvalidLinkName`] if any component of `path` contains a NUL byte, and
     /// [`Error::EditUnsupported`] if `path` has no link name.
     pub fn delete(&self, path: &str) -> Result<(), Error> {
         self.with_child_session(path, WriteEngine::delete)
@@ -4873,7 +4891,7 @@ impl Group {
     fn child_edit_path(&self, path: &str) -> Result<ObjectPathBuf, Error> {
         self.file.check_staged_writable()?;
         self.refuse_if_discarded()?;
-        let relative = ObjectPath::parse(path);
+        let relative = ObjectPath::parse(path)?;
         if relative.components().is_empty() {
             // A write addresses a link, and a path that parses to no
             // components spells none. libhdf5 rejects the same call from
@@ -4891,7 +4909,7 @@ impl Group {
         path: &str,
     ) -> Result<(ObjectPathBuf, Vec<(ObjectPathBuf, CreationId)>), Error> {
         self.file.check_staged_writable()?;
-        let relative = ObjectPath::parse(path);
+        let relative = ObjectPath::parse(path)?;
         let child = self.child_path(&relative);
         let has_ancestors =
             !relative.components().is_empty() && child.as_ref().is_some_and(|path| path.len() > 1);
@@ -5390,6 +5408,11 @@ impl Dataset {
         if self.state.is_some() {
             return Ok(None);
         }
+        self.read_staged_meta()
+    }
+
+    #[inline(never)]
+    fn read_staged_meta(&self) -> Result<Option<StagedMeta>, Error> {
         self.file
             .with_read_section(|section| self.staged_meta_in(section))
     }
@@ -5456,6 +5479,24 @@ impl Dataset {
             }
         }
         self.with_state(|section, state| parse(&state.messages_in(section)))
+    }
+
+    fn with_messages_or_staged<R>(
+        &self,
+        from_staged: impl FnOnce(StagedMeta) -> Result<R, Error>,
+        mut from_messages: impl FnMut(&DatasetMessages<'_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        if let Some(state) = self.current_state(self.file.content_revision()) {
+            let messages = state.inline_messages(self.file.widths);
+            let parsed = from_messages(&messages);
+            if !messages.needs_section() {
+                return parsed;
+            }
+        }
+        if let Some(meta) = self.staged_meta()? {
+            return from_staged(meta);
+        }
+        self.with_state(|section, state| from_messages(&state.messages_in(section)))
     }
 
     fn current_state(&self, content_revision: u64) -> Option<Shared<DatasetState>> {
@@ -6523,10 +6564,12 @@ impl Dataset {
     /// Returns [`Error::MissingMessage`] if the object header has no Dataspace message, or
     /// [`Error::Format`] if the message is malformed.
     pub fn shape(&self) -> Result<Vec<u64>, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return Ok(meta.dimensions);
+        if let Some(state) = self.current_state(self.file.content_revision())
+            && let Some(dataspace) = state.kept_dataspace()
+        {
+            return Ok(dataspace.dimensions().to_vec());
         }
-        self.with_messages(|messages| Ok(messages.dataspace()?.dimensions().to_vec()))
+        self.resolve_shape()
     }
 
     /// Returns the dataset's maximum dimensions, when it is extensible.
@@ -6577,15 +6620,14 @@ impl Dataset {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn maxshape(&self) -> Result<Option<Vec<MaxExtent>>, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return Ok(meta.maxshape);
-        }
-        self.with_messages(|messages| {
-            Ok(messages
-                .dataspace()?
+        if let Some(state) = self.current_state(self.file.content_revision())
+            && let Some(dataspace) = state.kept_dataspace()
+        {
+            return Ok(dataspace
                 .extensible_max_dimensions()
-                .map(<[MaxExtent]>::to_vec))
-        })
+                .map(<[MaxExtent]>::to_vec));
+        }
+        self.resolve_maxshape()
     }
 
     /// Returns whether the dataset uses chunked storage.
@@ -6593,10 +6635,16 @@ impl Dataset {
     /// Filtered datasets are always chunked. Returns `false` when the layout cannot be read or is
     /// not chunked. A staged dataset returns the storage its builder selected.
     pub fn is_chunked(&self) -> bool {
-        if let Ok(Some(meta)) = self.staged_meta() {
-            return meta.chunked.is_some();
-        }
-        matches!(self.data_layout(), Ok(DataLayout::Chunked { .. }))
+        self.with_messages_or_staged(
+            |meta| Ok(meta.chunked.is_some()),
+            |messages| {
+                Ok(matches!(
+                    messages.data_layout()?,
+                    DataLayout::Chunked { .. }
+                ))
+            },
+        )
+        .unwrap_or(false)
     }
 
     /// Returns the dataset's chunk dimensions, one per rank, or `Ok(None)` if not chunked.
@@ -6610,21 +6658,21 @@ impl Dataset {
     /// Returns [`Error::Format`] if the data-layout message or dataspace cannot be parsed.
     /// Propagates errors from resolving the dataset or reading its metadata.
     pub fn chunk_shape(&self) -> Result<Option<Vec<u64>>, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return Ok(meta.chunked.map(|chunked| chunked.chunk_shape));
-        }
-        self.with_messages(|messages| {
-            let DataLayout::Chunked {
-                chunk_dimensions, ..
-            } = messages.data_layout()?
-            else {
-                return Ok(None);
-            };
-            Ok(strip_element_dimension(
-                &chunk_dimensions,
-                messages.dataspace()?,
-            ))
-        })
+        self.with_messages_or_staged(
+            |meta| Ok(meta.chunked.map(|chunked| chunked.chunk_shape)),
+            |messages| {
+                let DataLayout::Chunked {
+                    chunk_dimensions, ..
+                } = messages.data_layout()?
+                else {
+                    return Ok(None);
+                };
+                Ok(strip_element_dimension(
+                    &chunk_dimensions,
+                    messages.dataspace()?,
+                ))
+            },
+        )
     }
 
     /// Returns the filter identifiers in application order.
@@ -6641,19 +6689,24 @@ impl Dataset {
     /// is zero. Propagates errors from resolving the dataset, reading its metadata, or parsing
     /// messages.
     pub fn filters(&self) -> Result<Vec<FilterId>, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return Ok(meta
-                .filters
-                .into_iter()
-                .map(|spec| spec.kind.filter_id())
-                .collect());
-        }
-        self.filter_pipeline_parsed()?
-            .into_iter()
-            .flat_map(FilterPipeline::into_filters)
-            .map(|description| FilterId::try_from(description.filter_id))
-            .collect::<Result<_, _>>()
-            .map_err(Error::from)
+        self.with_messages_or_staged(
+            |meta| {
+                Ok(meta
+                    .filters
+                    .into_iter()
+                    .map(|spec| spec.kind.filter_id())
+                    .collect())
+            },
+            |messages| {
+                messages
+                    .filter_pipeline()?
+                    .into_iter()
+                    .flat_map(FilterPipeline::into_filters)
+                    .map(|description| FilterId::try_from(description.filter_id))
+                    .collect::<Result<_, _>>()
+                    .map_err(Error::from)
+            },
+        )
     }
 
     /// Returns how and where this dataset's raw data is stored: compact, contiguous, chunked, or
@@ -6679,10 +6732,7 @@ impl Dataset {
     /// parameters cannot be parsed. Propagates errors from resolving the dataset or reading its
     /// metadata.
     pub fn layout(&self) -> Result<Layout, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return meta.layout();
-        }
-        self.with_messages(|messages| {
+        self.with_messages_or_staged(StagedMeta::layout, |messages| {
             Ok(match messages.data_layout()? {
                 DataLayout::Compact { data } => Layout::Compact {
                     size: data.len() as u64,
@@ -6726,15 +6776,17 @@ impl Dataset {
     /// Returns [`Error::Format`] if the data-layout message or staged chunk-index parameters
     /// cannot be parsed. Propagates errors from resolving the dataset or reading its metadata.
     pub fn chunk_index(&self) -> Result<Option<ChunkIndex>, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return meta.chunk_index();
-        }
-        match self.data_layout()? {
-            DataLayout::Chunked { index, .. } => Ok(Some(ChunkIndex::from_layout(index))),
-            DataLayout::Compact { .. } | DataLayout::Contiguous { .. } | DataLayout::Virtual => {
-                Ok(None)
-            }
-        }
+        self.with_messages_or_staged(
+            |meta| meta.chunk_index(),
+            |messages| {
+                Ok(match messages.data_layout()? {
+                    DataLayout::Chunked { index, .. } => Some(ChunkIndex::from_layout(index)),
+                    DataLayout::Compact { .. }
+                    | DataLayout::Contiguous { .. }
+                    | DataLayout::Virtual => None,
+                })
+            },
+        )
     }
 
     /// Returns every allocated chunk in index order, with its originating filter pipeline.
@@ -6806,25 +6858,26 @@ impl Dataset {
     /// shuffle filter's element size is invalid. Propagates errors from resolving the dataset,
     /// reading its metadata, or parsing messages.
     pub fn filter_pipeline(&self) -> Result<Vec<Filter>, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            let width = self.file.widths.offsets;
-            let datatype = &meta.datatype;
-            return meta
-                .filters
-                .into_iter()
-                .map(|spec| {
-                    Filter::from_staged(spec, || {
-                        hdf5_pure_format::__private::stored_element_size(datatype, width)
-                    })
-                })
-                .collect::<Result<_, _>>()
-                .map_err(Error::from);
-        }
+        let width = self.file.widths.offsets;
         #[expect(
             clippy::redundant_closure_for_method_calls,
             reason = "method item fixes the DatasetMessages lifetime and fails the higher-ranked bound"
         )]
-        self.with_messages(|messages| messages.filters())
+        self.with_messages_or_staged(
+            |meta| {
+                let datatype = &meta.datatype;
+                meta.filters
+                    .into_iter()
+                    .map(|spec| {
+                        Filter::from_staged(spec, || {
+                            hdf5_pure_format::__private::stored_element_size(datatype, width)
+                        })
+                    })
+                    .collect::<Result<_, _>>()
+                    .map_err(Error::from)
+            },
+            |messages| messages.filters(),
+        )
     }
 
     /// Returns the absolute file position of `address`, and `None` where a layout message stores
@@ -6874,12 +6927,12 @@ impl Dataset {
     /// datatype parsing errors.
     pub fn element_size(&self) -> Result<u64, Error> {
         let width = self.file.widths.offsets;
-        let size = if let Some(meta) = self.staged_meta()? {
-            hdf5_pure_format::__private::stored_element_size(&meta.datatype, width)?
-        } else {
-            self.with_messages(|messages| Ok(messages.datatype()?.element_size_at(width)?))?
-        };
-        Ok(NonZeroU64::from(size).get())
+        if let Some(state) = self.current_state(self.file.content_revision())
+            && let Some(datatype) = state.kept_datatype()
+        {
+            return Ok(NonZeroU64::from(datatype.element_size_at(width)?).get());
+        }
+        self.resolve_element_size()
     }
 
     /// Returns the dataset's fill time policy.
@@ -7199,9 +7252,10 @@ impl Dataset {
                     .read_vlen_strings(&descriptors)
                     .map(ElementRead::Decoded);
             }
-            let prepared = reader.prepare()?;
-            let bytes = reader.read_bytes(prepared.spec()?)?;
-            Ok(prepared.into_stored(bytes))
+            reader.with_prepared(|prepared| {
+                let bytes = reader.read_bytes(&prepared.spec()?)?;
+                Ok(prepared.into_stored(bytes))
+            })
         })?
         .into_strings()
     }
@@ -7218,9 +7272,10 @@ impl Dataset {
     pub fn vlen_string_payload_size(&self) -> Result<u64, Error> {
         let (bytes, count) = self.with_reader(|reader| {
             require_vlen_string(reader.datatype()?)?;
-            let prepared = reader.prepare()?;
-            let bytes = reader.read_bytes(prepared.spec()?)?;
-            Ok((bytes, prepared.dataspace.element_count()?))
+            reader.with_prepared(|prepared| {
+                let bytes = reader.read_bytes(&prepared.spec()?)?;
+                Ok((bytes, prepared.dataspace.element_count()?))
+            })
         })?;
         Ok(data::vlen_string_payload_size(
             &bytes,
@@ -7379,7 +7434,7 @@ impl Dataset {
             });
         }
         self.with_reader(|reader| {
-            let raw = reader.read_bytes(reader.prepare()?.spec()?)?;
+            let raw = reader.read_raw_bytes()?;
             let extracted = data::extract_embedded_vl_descriptors(&raw, slots, n, options)?;
             let mut objects = Vec::with_capacity(extracted.offsets.len());
             for slot in &extracted.slots {
@@ -7491,10 +7546,12 @@ impl Dataset {
     /// contains more than 64 descriptions, including the outer description.
     /// Propagates errors resolving the dataset and reading the message.
     pub fn datatype(&self) -> Result<Datatype, Error> {
-        if let Some(meta) = self.staged_meta()? {
-            return Ok(meta.datatype);
+        if let Some(state) = self.current_state(self.file.content_revision())
+            && let Some(datatype) = state.kept_datatype()
+        {
+            return Ok(datatype.datatype().clone());
         }
-        self.with_messages(|messages| Ok(messages.datatype()?.datatype().clone()))
+        self.resolve_datatype()
     }
 
     /// Returns the object-header address of this dataset's committed element type, as its
@@ -7521,14 +7578,6 @@ impl Dataset {
             reason = "method item fixes the DatasetMessages lifetime and fails the higher-ranked bound"
         )]
         self.with_messages(|messages| messages.data_layout())
-    }
-
-    pub(crate) fn filter_pipeline_parsed(&self) -> Result<Option<FilterPipeline>, Error> {
-        #[expect(
-            clippy::redundant_closure_for_method_calls,
-            reason = "method item fixes the DatasetMessages lifetime and fails the higher-ranked bound"
-        )]
-        self.with_messages(|messages| messages.filter_pipeline())
     }
 
     /// Returns the current header, with the body of its Filter Pipeline message if that message is
@@ -7605,8 +7654,14 @@ impl Dataset {
     pub fn read_raw(&self) -> Result<Vec<u8>, Error> {
         match self.read_cached_whole_raw()? {
             CachedWholeRead::Hit(bytes) => Ok(bytes),
-            CachedWholeRead::Fallback(state) => self
-                .with_fallback_reader(state, |reader| reader.read_bytes(reader.prepare()?.spec()?)),
+            CachedWholeRead::Fallback(state) =>
+            {
+                #[expect(
+                    clippy::redundant_closure_for_method_calls,
+                    reason = "method item fixes the DatasetReader lifetime and fails the higher-ranked bound"
+                )]
+                self.with_fallback_reader(state, |reader| reader.read_raw_bytes())
+            }
         }
     }
 
@@ -8284,9 +8339,10 @@ impl Dataset {
     pub fn read_compound<T: H5Compound>(&self) -> Result<Vec<T>, Error> {
         let (bytes, datatype) = self.with_reader(|reader| {
             data::require_compound_size(reader.datatype()?)?;
-            let prepared = reader.prepare()?;
-            let bytes = reader.read_bytes(prepared.spec()?)?;
-            Ok((bytes, Shared::clone(prepared.datatype)))
+            reader.with_prepared(|prepared| {
+                let bytes = reader.read_bytes(&prepared.spec()?)?;
+                Ok((bytes, Shared::clone(prepared.datatype)))
+            })
         })?;
         Ok(data::decode_compound_slice(datatype.datatype(), &bytes)?)
     }
@@ -8325,7 +8381,7 @@ impl Dataset {
                 return Ok(None);
             };
             let reader = DatasetReader::stored(self, section, state);
-            let bytes = reader.read_bytes(reader.prepare()?.spec()?)?;
+            let bytes = reader.read_raw_bytes()?;
             Ok(Some((stored.trim_end_matches('\0').to_owned(), bytes)))
         })?;
         let Some((stored, bytes)) = hashed else {
@@ -8341,7 +8397,9 @@ impl Dataset {
 
     fn read_raw_selection(&self, request: RegionRequest<'_>) -> Result<Vec<u8>, Error> {
         self.with_reader(|reader| {
-            reader.read_region_bytes(&request.parse(reader.prepare()?.spec()?)?)
+            reader.with_prepared(|prepared| {
+                reader.read_region_bytes(&request.parse(&prepared.spec()?)?)
+            })
         })
     }
 
@@ -8350,10 +8408,51 @@ impl Dataset {
         request: RegionRequest<'_>,
     ) -> Result<(Vec<u8>, Datatype), Error> {
         self.with_reader(|reader| {
-            let prepared = reader.prepare()?;
-            let bytes = reader.read_region_bytes(&request.parse(prepared.spec()?)?)?;
-            Ok((bytes, prepared.datatype.datatype().clone()))
+            reader.with_prepared(|prepared| {
+                let bytes = reader.read_region_bytes(&request.parse(&prepared.spec()?)?)?;
+                Ok((bytes, prepared.datatype.datatype().clone()))
+            })
         })
+    }
+
+    #[inline(never)]
+    fn resolve_shape(&self) -> Result<Vec<u64>, Error> {
+        if let Some(meta) = self.staged_meta()? {
+            return Ok(meta.dimensions);
+        }
+        self.with_messages(|messages| Ok(messages.dataspace()?.dimensions().to_vec()))
+    }
+
+    #[inline(never)]
+    fn resolve_maxshape(&self) -> Result<Option<Vec<MaxExtent>>, Error> {
+        if let Some(meta) = self.staged_meta()? {
+            return Ok(meta.maxshape);
+        }
+        self.with_messages(|messages| {
+            Ok(messages
+                .dataspace()?
+                .extensible_max_dimensions()
+                .map(<[MaxExtent]>::to_vec))
+        })
+    }
+
+    #[inline(never)]
+    fn resolve_datatype(&self) -> Result<Datatype, Error> {
+        if let Some(meta) = self.staged_meta()? {
+            return Ok(meta.datatype);
+        }
+        self.with_messages(|messages| Ok(messages.datatype()?.datatype().clone()))
+    }
+
+    #[inline(never)]
+    fn resolve_element_size(&self) -> Result<u64, Error> {
+        let width = self.file.widths.offsets;
+        let size = if let Some(meta) = self.staged_meta()? {
+            hdf5_pure_format::__private::stored_element_size(&meta.datatype, width)?
+        } else {
+            self.with_messages(|messages| Ok(messages.datatype()?.element_size_at(width)?))?
+        };
+        Ok(NonZeroU64::from(size).get())
     }
 }
 
@@ -8424,10 +8523,10 @@ fn find_message_body(
 /// came from.
 ///
 /// A member whose name is no path component, such as the empty name a malformed file can store,
-/// has no [`LinkName`] for the iterators to pass, and they return its handle with `None` for a
+/// has no [`PathComponent`] for the iterators to pass, and they return its handle with `None` for a
 /// path.
-fn child_path_of(parent: Option<&ObjectPathBuf>, name: LinkName<'_>) -> Option<ObjectPathBuf> {
-    Some(parent?.join(&LinkNameBuf::from(name)))
+fn child_path_of(parent: Option<&ObjectPathBuf>, name: PathComponent<'_>) -> Option<ObjectPathBuf> {
+    Some(parent?.join(&PathComponentBuf::from(name)))
 }
 
 fn repack_group_link_error(error: GroupLinkInspectionError) -> Error {

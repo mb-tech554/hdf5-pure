@@ -1,61 +1,58 @@
 set lazy
 
 import "constants.just"
+import "h5p-dev.just"
 set working-directory := ".."
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-uv := "uv run --project scripts/python --locked"
 # The crosscheck features the libhdf5 recipes enable by default.
 HDF5_FEATURES := "serde,ndarray,provenance"
 
-# The whole matrix: every release, built under tmp/hdf5 on first use.
+# The whole matrix: every release, installed under tmp/hdf5 on first use.
 default PROFILE="test": (test-hdf5-all "serde,ndarray" PROFILE) (test-matio "--cargo-profile" PROFILE)
 
-# Build libhdf5 VERSION, a series such as 1.14 or its release, and its tools under tmp/hdf5.
-hdf5-build VERSION:
-    {{ uv }} hdf5-build {{ VERSION }}
+# Install prebuilt libhdf5 VERSION, a series such as 1.14 or its release, under tmp/hdf5.
+hdf5-install VERSION: ensure-h5p-dev
+    {{ H5P_DEV }} hdf5 install {{ VERSION }}
 
 # For eval "$(just interop::hdf5-env 1.8.23)" && just interop::test-external-hdf5.
 # Shell exports that make a build link the libhdf5 under tmp/hdf5/VERSION.
-hdf5-env VERSION:
-    @{{ uv }} hdf5-build {{ VERSION }} --env
+hdf5-env VERSION: ensure-h5p-dev
+    @{{ H5P_DEV }} hdf5 env {{ VERSION }}
 
 # The crosscheck feature for the release series of libhdf5 VERSION, empty for 1.8.
-hdf5-release-feature VERSION:
-    @{{ uv }} hdf5-build {{ VERSION }} --feature
+hdf5-release-feature VERSION: ensure-h5p-dev
+    @{{ H5P_DEV }} hdf5 feature {{ VERSION }}
 
 # Every release scripts/hdf5-releases.toml lists, oldest first, or with `--json` as a JSON array.
-hdf5-versions *ARGS:
-    @{{ uv }} hdf5-build --list {{ ARGS }}
+hdf5-versions *ARGS: ensure-h5p-dev
+    @{{ H5P_DEV }} hdf5 list {{ ARGS }}
 
 # Tests every release with `FEATURES` and checks the bundled free-space snapshots.
-test-hdf5-all FEATURES=HDF5_FEATURES PROFILE="test":
+test-hdf5-all FEATURES=HDF5_FEATURES PROFILE="test": ensure-h5p-dev
     #!/usr/bin/env bash
     set -euo pipefail
-    for version in $({{ uv }} hdf5-build --list); do
-        {{ quote(just_executable()) }} interop::test-hdf5 \
-            "$version" {{ quote(FEATURES) }} \
-            --cargo-profile {{ quote(PROFILE) }}
+    for version in $({{ H5P_DEV }} hdf5 list); do
+        just interop::test-hdf5 \
+            "$version" "{{ FEATURES }}" \
+            --cargo-profile "{{ PROFILE }}"
     done
     unset HDF5_DIR
-    INSTA_UPDATE=no {{ quote(just_executable()) }} interop::test-bundled \
-        --cargo-profile {{ quote(PROFILE) }} file_space reader::native_crosschecks fractal_heap_storage::native_crosschecks
+    INSTA_UPDATE=no just interop::test-bundled \
+        --cargo-profile "{{ PROFILE }}" file_space reader::native_crosschecks fractal_heap_storage::native_crosschecks
 
 # Cargo `COMMAND` with `FEATURES` and `ARGS`, linking libhdf5 `VERSION` and its release series.
 [private]
-cargo-hdf5 VERSION FEATURES COMMAND *ARGS: (hdf5-build VERSION)
+cargo-hdf5 VERSION FEATURES COMMAND *ARGS: (hdf5-install VERSION)
     #!/usr/bin/env bash
     set -euo pipefail
-    release_feature="$({{ quote(just_executable()) }} interop::hdf5-release-feature {{ VERSION }})"
-    eval "$({{ quote(just_executable()) }} interop::hdf5-env {{ VERSION }})"
+    release_feature="$(just interop::hdf5-release-feature {{ VERSION }})"
+    eval "$(just interop::hdf5-env {{ VERSION }})"
     if [ -z "$release_feature" ]; then export NEXTEST_NO_TESTS=pass; fi
     cargo {{ COMMAND }} --locked --features "libhdf5,{{ FEATURES }}${release_feature:+,$release_feature}" {{ if ARGS =~ SELECTS { "" } else { INTEROP } }} {{ ARGS }}
 
-# Run cross tests on libhdf5 `VERSION` with `FEATURES` over the crates that link it, or over `ARGS`. Built under tmp/hdf5 on first use.
+# Run cross tests on libhdf5 `VERSION` with `FEATURES` over the crates that link it, or over `ARGS`. Installed under tmp/hdf5 on first use.
 test-hdf5 VERSION FEATURES=HDF5_FEATURES *ARGS: (cargo-hdf5 VERSION FEATURES "nextest run --profile interop" ARGS)
-
-# Run one configured nextest group against libhdf5 `VERSION`.
-test-hdf5-group VERSION GROUP FEATURES=HDF5_FEATURES *ARGS: (test-hdf5 VERSION FEATURES "-E 'group(" + GROUP + ")'" ARGS)
 
 test-extended-hdf5 VERSION FEATURES=HDF5_FEATURES *ARGS: (cargo-hdf5 VERSION FEATURES "nextest run --profile extended-interop" ARGS)
 

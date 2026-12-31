@@ -30,27 +30,33 @@ ci-nightly: nightly
 ci-docs-rs: docs-rs
 
 # The `default` matrix entries' tests, over every workspace crate but the crosschecks.
+[private]
 ci-test CARGO_PROFILE: (test "--cargo-profile" CARGO_PROFILE "--profile" "ci")
 
 # The `full` matrix entries' tests, over the same crates with the facade's full-public features.
+[private]
 ci-test-full CARGO_PROFILE: (test-full "--cargo-profile" CARGO_PROFILE "--profile" "ci")
 
 # The `default` matrix entries' tests under the extended nextest profile.
+[private]
 ci-test-extended CARGO_PROFILE: (test-extended "--cargo-profile" CARGO_PROFILE)
 
 # The `full` matrix entries' tests under the extended nextest profile.
+[private]
 ci-test-extended-full CARGO_PROFILE: (test-extended-full "--cargo-profile" CARGO_PROFILE)
 
 # The `default` matrix entries' doctests.
+[private]
 ci-doctest CARGO_PROFILE: (doctest "--profile" CARGO_PROFILE)
 
 # The `full` matrix entries' doctests.
+[private]
 ci-doctest-full CARGO_PROFILE: (doctest-full "--profile" CARGO_PROFILE)
 
 ci-essentials: fmt-check clippy-full doc (test-full "--cargo-profile" CI_TEST_PROFILE) (doctest-full "--profile" CI_TEST_PROFILE)
 
 # Broad local validation gate. GitHub Actions additionally runs CI-specific matrix and cross-target checks.
-ci-local: nightly ci-essentials clippy-feature-powerset clippy-no-std-feature-powerset docs-rs check-release examples portability::default hygiene::default python::default prose::default api::default soundness::default (interop::default CI_TEST_PROFILE) (test "--cargo-profile" CI_TEST_PROFILE) (doctest "--profile" CI_TEST_PROFILE)
+ci-local: nightly ci-essentials clippy-feature-powerset clippy-no-std-feature-powerset docs-rs check-release examples portability::default hygiene::default prose::default api::default soundness::default (interop::default CI_TEST_PROFILE) (test "--cargo-profile" CI_TEST_PROFILE) (doctest "--profile" CI_TEST_PROFILE)
 
 alias cie := ci-essentials
 alias cil := ci-local

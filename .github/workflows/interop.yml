@@ -38,8 +38,6 @@ jobs:
       pull-requests: read
     outputs:
       run: ${{ github.event_name != 'pull_request' || steps.filter.outputs.run == 'true' }}
-      matio-image: ${{ steps.filter.outputs.matio-image == 'true' }}
-      matio-os: ${{ github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-latest"]' }}
     steps:
       - name: Filter the changed paths
         id: filter
@@ -55,34 +53,17 @@ jobs:
               - rust-toolchain.toml
               - .cargo/**
               - .config/nextest.toml
-              - scripts/python/pyproject.toml
-              - scripts/python/uv.lock
-              - scripts/python/src/hdf5_pure_scripts/__init__.py
-              - scripts/python/src/hdf5_pure_scripts/build_hdf5.py
               - crates/**
               - testing/**
               - tests/data/**
               - justfile
               - scripts/interop.just
+              - scripts/h5lens.just
+              - scripts/h5p-dev.just
               - scripts/constants.just
               - scripts/hdf5-releases.toml
               - .github/interop-pr-matrix.json
               - .github/workflows/interop.yml
-              - ci/matio.env
-              - docker/ci/matio/**
-              - scripts/ci/matio-image.sh
-              - scripts/ci/run-matio.sh
-              - scripts/ci/install-mold.sh
-              - .github/actions/install-tools/**
-              - .github/actions/select-docker-image/**
-              - .github/actions/setup-windows-zlib/**
-              - .github/workflows/ci-images.yml
-            matio-image:
-              - ci/matio.env
-              - rust-toolchain.toml
-              - docker/ci/matio/**
-              - scripts/ci/matio-image.sh
-              - scripts/ci/install-mold.sh
 
   # The HDF5 version and platform combinations for this event, and the newest supported release.
   releases:
@@ -102,14 +83,9 @@ jobs:
           persist-credentials: false
 
       - name: Install tools
-        uses: $/.github/actions/install-tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
         with:
           tools: just
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          save-cache: ${{ github.ref == 'refs/heads/master' }}
 
       - name: List the releases
         id: list
@@ -122,8 +98,7 @@ jobs:
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "latest=$(just interop::hdf5-versions | tail -n 1)" >> "$GITHUB_OUTPUT"
 
-  # The test suite linking each release of the C library. Each release is
-  # built from source by `just interop::hdf5-build` and cached.
+  # The test suite linking each prebuilt release of the C library installed by `just interop::hdf5-install`.
   hdf5:
     name: hdf5 / ${{ matrix.version }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -158,71 +133,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' && matrix.version == needs.releases.outputs.latest }}
 
       - name: Install tools
-        uses: $/.github/actions/install-tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
         with:
           tools: cargo-nextest just
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          save-cache: ${{ github.ref == 'refs/heads/master' }}
+      - name: Install HDF5 ${{ matrix.version }}
+        run: just interop::hdf5-install "$HDF5_VERSION"
 
-      - name: Setup Windows zlib
-        id: zlib
-        if: runner.os == 'Windows'
-        uses: $/.github/actions/setup-windows-zlib
-        with:
-          save-cache: ${{ github.repository == 'hdf5-pure/hdf5-pure' && github.ref == 'refs/heads/master' && matrix.version == needs.releases.outputs.latest }}
-
-      - name: Restore the HDF5 build
-        id: hdf5-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: tmp/hdf5/${{ matrix.version }}
-          # On Windows the HDF5 DLL imports the zlib DLL from the installed package.
-          key: hdf5-${{ matrix.version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/python/src/hdf5_pure_scripts/build_hdf5.py', 'scripts/hdf5-releases.toml') }}${{ runner.os == 'Windows' && format('-zlib-{0}', steps.zlib.outputs.abi) || '' }}
-
-      - name: Build HDF5 ${{ matrix.version }}
-        run: just interop::hdf5-build "$HDF5_VERSION"
-
-      - name: Save the HDF5 build
-        if: github.ref == 'refs/heads/master' && steps.hdf5-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: tmp/hdf5/${{ matrix.version }}
-          key: ${{ steps.hdf5-cache.outputs.cache-primary-key }}
-
-      - name: Crosscheck — file space
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" file-space "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — append
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" append "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — attributes
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" attributes "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — storage
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" storage "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — editing
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" editing "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — types
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" types "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — compatibility
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" compat "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
-
-      - name: Crosscheck — other
-        if: ${{ !cancelled() }}
-        run: just interop::test-hdf5-group "$HDF5_VERSION" @global "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
+      - name: Crosschecks
+        run: just interop::test-hdf5 "$HDF5_VERSION" "$CROSSCHECK_FEATURES" --cargo-profile "$HDF5_CARGO_PROFILE"
 
       - name: Extended crosschecks
         if: ${{ !cancelled() }}
@@ -246,20 +165,79 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.version == needs.releases.outputs.latest
         run: just interop::lint-hdf5 "$HDF5_VERSION" "$CROSSCHECK_FEATURES"
 
-  # libhdf5 for MATLAB files, reading back what `mat` writes.
-  # From conda-forge because the test calls `Mat_VarCreateStruct2`, which no
-  # distribution package has yet.
-  matio:
-    name: matio / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  # Bounded HDFGroup/h5lens corpus sweep and static libhdf5 differential check.
+  h5lens-corpus:
+    name: h5lens-corpus
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [changes, releases]
+    if: needs.changes.outputs.run == 'true'
+
+    env:
+      HDF5_VERSION: ${{ needs.releases.outputs.latest }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: h5lens-corpus
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Install tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
+        with:
+          tools: just
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          save-cache: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Sweep the h5lens corpus
+        run: just h5lens::sweep "$HDF5_VERSION"
+
+  # Crosscheck `mat` output against libmatio in the prebuilt Linux image.
+  matio-linux:
+    name: matio / ubuntu-latest
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/hdf5-pure/matio:2026-12-30
     timeout-minutes: 30
     needs: changes
     if: needs.changes.outputs.run == 'true'
 
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(needs.changes.outputs.matio-os) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: matio-2026-12-30
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: Crosscheck against the reference library
+        run: just interop::test-matio --cargo-profile ci-test
+
+  # Crosscheck `mat` output against conda-forge libmatio on macOS.
+  matio-macos:
+    name: matio / macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 30
+    needs: changes
+    if: needs.changes.outputs.run == 'true' && github.event_name != 'pull_request'
 
     defaults:
       run:
@@ -272,43 +250,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        if: matrix.os != 'ubuntu-latest'
         run: rustup toolchain install
 
-      - name: Select the matio image
-        if: matrix.os == 'ubuntu-latest'
-        id: image
-        uses: $/.github/actions/select-docker-image
-        with:
-          script: scripts/ci/matio-image.sh
-          candidate-image: hdf5-pure-matio:candidate
-          force-build: ${{ needs.changes.outputs.matio-image }}
-
-      - name: Cache the matio Cargo environment
-        if: matrix.os == 'ubuntu-latest'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        env: &matio-docker-env
-          MATIO_IMAGE: ${{ steps.image.outputs.image }}
-          CARGO_HOME: ${{ github.workspace }}/../matio-cargo
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target/matio-${{ steps.image.outputs.identity }}
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: cc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C force-frame-pointers=yes -C link-arg=-fuse-ld=mold -C link-arg=-Wl,-rpath,/opt/matio/lib
-        with:
-          shared-key: matio-${{ steps.image.outputs.identity }}-${{ hashFiles('scripts/ci/run-matio.sh') }}
-          cmd-format: env -u CARGO_ENCODED_RUSTFLAGS bash scripts/ci/run-matio.sh {0}
-          cache-bin: false
-          workspaces: . -> target/matio-${{ steps.image.outputs.identity }}
-          cache-targets: ${{ steps.image.outputs.candidate != 'true' }}
-          save-if: ${{ github.ref == 'refs/heads/master' && steps.image.outputs.candidate != 'true' }}
-
-      - name: Crosscheck in the matio image
-        if: matrix.os == 'ubuntu-latest'
-        shell: bash
-        env: *matio-docker-env
-        run: bash scripts/ci/run-matio.sh just interop::test-matio --cargo-profile ci-test
-
       - name: Cache Cargo
-        if: matrix.os != 'ubuntu-latest'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: interop
@@ -316,13 +260,11 @@ jobs:
           save-if: false
 
       - name: Install tools
-        if: matrix.os != 'ubuntu-latest'
-        uses: $/.github/actions/install-tools
+        uses: hdf5-pure/devtools/actions/install-tools@dbc111cfc1355ad2519d9c163f3c95012ef36e71 # h5p-lens-v0.1.2
         with:
           tools: cargo-nextest just
 
       - name: Install conda
-        if: matrix.os != 'ubuntu-latest'
         uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           auto-update-conda: false
@@ -332,11 +274,9 @@ jobs:
           conda-remove-defaults: "true"
 
       - name: Install libmatio
-        if: matrix.os != 'ubuntu-latest'
         run: conda install -y -c conda-forge libmatio
 
       - name: Crosscheck against the reference library
-        if: matrix.os != 'ubuntu-latest'
         run: |
           export LIBRARY_PATH="$CONDA_PREFIX/lib:${LIBRARY_PATH:-}"
           export RUSTFLAGS="-C link-args=-Wl,-rpath,$CONDA_PREFIX/lib"
@@ -346,7 +286,7 @@ jobs:
     name: ci-interop-guard
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [changes, releases, hdf5, matio]
+    needs: [changes, releases, hdf5, h5lens-corpus, matio-linux, matio-macos]
     permissions:
       contents: none
     if: always()
@@ -354,5 +294,9 @@ jobs:
       - name: Fail if any dependency failed
         if: >-
           contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-          || (needs.changes.outputs.run == 'true' && contains(needs.*.result, 'skipped'))
+          || (needs.changes.outputs.run == 'true' && (needs.releases.result == 'skipped'
+          || needs.hdf5.result == 'skipped' || needs.h5lens-corpus.result == 'skipped'
+          || needs.matio-linux.result == 'skipped'))
+          || (needs.changes.outputs.run == 'true' && github.event_name != 'pull_request'
+          && needs.matio-macos.result == 'skipped')
         run: exit 1

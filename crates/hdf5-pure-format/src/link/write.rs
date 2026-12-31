@@ -6,8 +6,9 @@ use core::error::Error;
 use core::fmt;
 use core::ops::Range;
 
+use hdf5_pure_core::__private as core_private;
+
 use super::error::LinkWireError;
-use super::name::{self, LinkName};
 use super::source::StoredLink;
 use super::view::{
     ASCII, CHARSET_PRESENT, CREATION_ORDER_LEN, CREATION_ORDER_PRESENT, EXTERNAL_VERSION_FLAGS,
@@ -82,7 +83,7 @@ impl<'a> Link<'a> {
         target: LinkTargetView<'a>,
     ) -> Result<Self, FormatError> {
         let name_bytes = name.as_bytes();
-        if !LinkName::is_valid(name_bytes) {
+        if !core_private::is_valid_link_name(name_bytes) {
             return Err(FormatError::InvalidLinkName(name.into()));
         }
         let value_len = checked_value_len(target).map_err(|error| match error {
@@ -133,6 +134,52 @@ impl<'a> Link<'a> {
             LinkTargetView::Hard {
                 object_header_address,
                 explicit_type: false,
+            },
+        )
+    }
+
+    /// Builds a soft Link message encoding from a borrowed name and target path.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "workspace-private link encoder behind #[doc(hidden)] __private"
+    )]
+    pub fn soft(
+        name: &'a str,
+        target_path: &'a str,
+        creation_order: Option<u64>,
+        charset: CharacterSet,
+    ) -> Result<Self, FormatError> {
+        Self::from_text_fields(
+            OffsetWidth::Eight,
+            name,
+            creation_order,
+            &charset,
+            LinkTargetView::Soft {
+                target_path: target_path.as_bytes(),
+            },
+        )
+    }
+
+    /// Builds an external Link message encoding from a borrowed name, file name, and object path.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "workspace-private link encoder behind #[doc(hidden)] __private"
+    )]
+    pub fn external(
+        name: &'a str,
+        filename: &'a str,
+        object_path: &'a str,
+        creation_order: Option<u64>,
+        charset: CharacterSet,
+    ) -> Result<Self, FormatError> {
+        Self::from_text_fields(
+            OffsetWidth::Eight,
+            name,
+            creation_order,
+            &charset,
+            LinkTargetView::External {
+                filename: filename.as_bytes(),
+                object_path: object_path.as_bytes(),
             },
         )
     }
@@ -444,7 +491,7 @@ fn checked_value_len(target: LinkTargetView<'_>) -> Result<u16, ValueLengthError
     let len = match target {
         LinkTargetView::Hard { .. } => return Ok(0),
         LinkTargetView::Soft { target_path } => {
-            if !name::is_symbolic_path(target_path) {
+            if !core_private::is_valid_symbolic_link_path(target_path) {
                 return Err(ValueLengthError::InvalidPath);
             }
             target_path.len()
@@ -453,7 +500,9 @@ fn checked_value_len(target: LinkTargetView<'_>) -> Result<u16, ValueLengthError
             filename,
             object_path,
         } => {
-            if !name::is_symbolic_path(filename) || !name::is_symbolic_path(object_path) {
+            if !core_private::is_valid_symbolic_link_path(filename)
+                || !core_private::is_valid_symbolic_link_path(object_path)
+            {
                 return Err(ValueLengthError::InvalidPath);
             }
             filename

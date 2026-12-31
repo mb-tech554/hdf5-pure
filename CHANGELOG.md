@@ -9,6 +9,31 @@ under Cargo's pre-1.0 conventions: a `0.x.0` bump may be breaking, `0.x.y` is no
 
 ## [Unreleased]
 
+### Added
+
+- `Link` and its checked name, target, user-defined kind, and traversal-order types represent
+  HDF5 group links and link targets, enforcing component-name and two-byte payload bounds while
+  exposing raw bytes alongside UTF-8 accessors ([#1807](https://github.com/hdf5-pure/hdf5-pure/pull/1807)).
+
+### Fixed
+
+- Fixed `File::dataset` and related path-taking operations accepting object paths that contain
+  NUL bytes. These operations reject NUL-byte components with `FormatError::InvalidLinkName`
+  ([#1808](https://github.com/hdf5-pure/hdf5-pure/pull/1808)).
+
+### Performance
+
+- `File::dataset` and related path-taking operations descend one path in a symbol-table group's
+  version 1 B-tree and use binary search on the matching symbol table node, avoiding full-group
+  B-tree and symbol-table scans during link lookup
+  ([#1812](https://github.com/hdf5-pure/hdf5-pure/pull/1812)).
+- `Group::datasets` and related dense-group and dense-attribute operations cache unfiltered
+  fractal-heap direct blocks across multi-object scans, avoiding repeated block-header reads and
+  indirect-block traversals within a bounded cache budget
+  ([#1811](https://github.com/hdf5-pure/hdf5-pure/pull/1811)).
+
+## [0.49.0] - 2026-12-30
+
 This is the first release in a long time to focus on API ergonomics and durability, and with that come many breaking changes. The in-place editing engine is rewritten to fix a defect present since 0.28.0, where a commit could leave a stored object reference pointing at freed space and made every commit slower as the file grew. Editing already held up to power loss better than libhdf5, and this release takes another major step: object headers are updated at their existing addresses, and metadata writes and edits are aligned to 512-byte physical sectors so that a torn write cannot corrupt them, while an editing session uses bounded memory however large the file is. Across the public API, error-prone types and methods are replaced with validated types, accessors, and stricter signatures. Most replaced APIs are deprecated and keep working, while APIs that were broken or partly broken are removed. The coming releases continue to refine and clean up the API, and a later rewrite of the editing engine is planned to add a metadata write-ahead log, with the goal of reaching the durability of databases such as SQLite and PostgreSQL.
 
 ### Breaking changes
@@ -198,7 +223,7 @@ This is the first release in a long time to focus on API ergonomics and durabili
   decoding sibling attributes. Value decoding returns `Error::AttributeDatatypeUnsupported` for
   datatypes without an `AttrValue` representation
   ([#1592](https://github.com/hdf5-pure/hdf5-pure/pull/1592)).
-- `Group::links` lists every link in a group with its name, its `LinkKind`, and its creation index,
+- `Group::links` lists every link in a group with its name, its `LinkTarget`, and its creation index,
   including the soft, external, and user-defined links the other listings skip
   ([#1507](https://github.com/hdf5-pure/hdf5-pure/issues/1507)).
 - `ChunkCacheConfig::is_enabled` reports whether decompressed chunk or chunk-index caching is
@@ -342,6 +367,10 @@ This is the first release in a long time to focus on API ergonomics and durabili
 
 #### Reading
 
+- `File::open` and related opening and SWMR refresh methods reject malformed superblock
+  extension headers, shared-message table errors, and unsupported must-understand extension
+  messages, while leaving File Space Info decoding lazy on read-only opens
+  ([#1789](https://github.com/hdf5-pure/hdf5-pure/pull/1789)).
 - `ChunkCacheStats::misses` and its derived lookup and hit-rate accessors exclude chunks counted
   as oversize ([#1573](https://github.com/hdf5-pure/hdf5-pure/pull/1573)).
 - `Dataset::read_raw_region` and related region reads prune version 1 chunk B-tree traversal to
@@ -1957,7 +1986,8 @@ Internal robustness and tests ([#26](https://github.com/hdf5-pure/hdf5-pure/issu
 - The MAT deserializer flattens 1×N and N×1 values to a 1-D sequence in `deserialize_any` (matching `deserialize_seq`).
 - Numeric/complex readers preserve 1×N / N×1 shape at the value layer; any flattening happens at the serde level.
 
-[Unreleased]: https://github.com/hdf5-pure/hdf5-pure/compare/v0.48.0...HEAD
+[Unreleased]: https://github.com/hdf5-pure/hdf5-pure/compare/v0.49.0...HEAD
+[0.49.0]: https://github.com/hdf5-pure/hdf5-pure/compare/v0.48.0...v0.49.0
 [0.48.0]: https://github.com/hdf5-pure/hdf5-pure/compare/v0.47.0...v0.48.0
 [0.47.0]: https://github.com/hdf5-pure/hdf5-pure/compare/v0.46.1...v0.47.0
 [0.46.1]: https://github.com/hdf5-pure/hdf5-pure/compare/v0.46.0...v0.46.1

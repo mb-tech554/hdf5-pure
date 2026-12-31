@@ -229,7 +229,7 @@ fn failed_provisional_tail_truncation_blocks_later_publication() {
         .unwrap();
     let allocation = engine
         .store()
-        .allocate(&[7; 16_384], AllocationClass::Raw)
+        .allocate(&vec![7; 16_384], AllocationClass::Raw)
         .unwrap();
     assert!(allocation.range().start().get() >= before.len() as u64);
     let error = engine.store().publish_allocations().err().unwrap();
@@ -277,7 +277,7 @@ fn failed_explicit_sync_discards_pending_staged_writes() {
         })
         .unwrap();
     engine
-        .create_group(&ObjectPathBuf::parse("pending"))
+        .create_group(&ObjectPathBuf::parse("pending").unwrap())
         .unwrap();
     engine.commit().unwrap();
     assert_eq!(engine.disk_bytes().unwrap(), before);

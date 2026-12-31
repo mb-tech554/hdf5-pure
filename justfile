@@ -14,9 +14,9 @@ mod hygiene "scripts/hygiene.just"
 mod fuzz "scripts/fuzz.just"
 # Test the facade and external interoperability suite with libhdf5 and libmatio
 mod interop "scripts/interop.just"
+# Run the HDFGroup/h5lens corpus sweep, differential checks, and inspection tools
+mod h5lens "scripts/h5lens.just"
 mod release "scripts/release.just"
-# format, lint, test python scripts
-mod python "scripts/python.just"
 # Recreate the hdf5 test files
 mod test-data "scripts/test-data.just"
 # Lints prose in comments & commit messages, using vale
@@ -24,7 +24,7 @@ mod prose "scripts/prose.just"
 
 [default]
 _default:
-    @{{ quote(just_executable()) }} --list
+    @just --list
 
 # Nextest over every workspace crate but the crosschecks, or over the packages `ARGS` selects.
 test *ARGS: (run "cargo nextest run --locked" WORKSPACE ARGS)
@@ -105,6 +105,40 @@ examples *PACKAGES:
 # Install the pinned nightly the docs.rs and fuzzing checks use.
 nightly:
     rustup toolchain install --no-self-update --profile minimal {{ NIGHTLY }}
+
+# Update the pinned `h5p-dev` tag and platform checksums in scripts/h5p-dev.just.
+update-h5p-dev TAG="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="{{ TAG }}"
+    if [ -z "$tag" ]; then
+        tag="$(gh release list --repo hdf5-pure/devtools --limit 100 --json tagName --jq '[.[] | select(.tagName | startswith("h5p-dev-v"))][0].tagName')"
+    fi
+    if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+        echo "failed to resolve an h5p-dev release tag" >&2
+        exit 1
+    fi
+    base="https://github.com/hdf5-pure/devtools/releases/download/${tag}"
+    linux_sha="$(curl -fsSL "${base}/h5p-dev-x86_64-unknown-linux-gnu.tar.gz.sha256" | awk '{print $1}')"
+    macos_sha="$(curl -fsSL "${base}/h5p-dev-aarch64-apple-darwin.tar.gz.sha256" | awk '{print $1}')"
+    windows_sha="$(curl -fsSL "${base}/h5p-dev-x86_64-pc-windows-msvc.tar.gz.sha256" | awk '{print $1}')"
+    for sha in "$linux_sha" "$macos_sha" "$windows_sha"; do
+        if [[ ! "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "invalid SHA-256 digest for ${tag}: ${sha}" >&2
+            exit 1
+        fi
+    done
+    tmp="$(mktemp scripts/h5p-dev.just.XXXXXX)"
+    trap 'rm -f "$tmp"' EXIT
+    sed \
+        -e "s|^H5P_DEV_TAG := \"[^\"]*\"|H5P_DEV_TAG := \"${tag}\"|" \
+        -e "s|\(\"x86_64-unknown-linux-gnu\" \"\)[^\"]*\"|\1${linux_sha}\"|" \
+        -e "s|\(\"aarch64-apple-darwin\" \"\)[^\"]*\"|\1${macos_sha}\"|" \
+        -e "s|\(\"x86_64-pc-windows-msvc\" \"\)[^\"]*\"|\1${windows_sha}\"|" \
+        scripts/h5p-dev.just > "$tmp"
+    chmod 0644 "$tmp"
+    mv "$tmp" scripts/h5p-dev.just
+    git diff scripts/h5p-dev.just
 
 # Everything cargo built for the workspace.
 clean:

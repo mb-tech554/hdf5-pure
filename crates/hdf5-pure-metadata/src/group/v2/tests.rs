@@ -37,7 +37,7 @@ use super::*;
 use crate::address::{AddressMap, ImageFormat};
 use crate::fractal_heap::{self, HeapSource};
 use crate::object_header;
-use crate::object_path::{LinkName, ObjectPath, ObjectPathBuf, SoftLinkPath};
+use crate::object_path::{ObjectPath, ObjectPathBuf, PathComponent, SoftLinkPath};
 use crate::superblock;
 use crate::view::{PhysicalBytes, PhysicalView};
 
@@ -121,7 +121,7 @@ fn indexed_hash_collisions_compare_names_before_link_targets(#[case] present: bo
         &stored,
         &index,
         OffsetWidth::Eight,
-        LinkName::new(names[0]).unwrap(),
+        PathComponent::new(names[0]).unwrap(),
         |id| {
             reads.push(id[0]);
             Ok(messages[usize::from(id[0])].clone())
@@ -130,7 +130,7 @@ fn indexed_hash_collisions_compare_names_before_link_targets(#[case] present: bo
     .unwrap();
     assert_eq!(
         target,
-        present.then_some(NamedLinkTarget::Hard(RelativeAddress::new(42)))
+        present.then_some(resolve::NamedLinkTarget::Hard(RelativeAddress::new(42)))
     );
     assert_eq!(reads, if present { vec![1, 0] } else { vec![1] });
 }
@@ -148,8 +148,8 @@ fn soft_link_targets_use_relative_or_absolute_starting_groups(
     let result = resolve_link_path(
         0,
         1,
-        &ObjectPathBuf::parse("g"),
-        &ObjectPath::parse(path),
+        &ObjectPathBuf::parse("g").unwrap(),
+        &ObjectPath::parse(path).unwrap(),
         |address, name| {
             Ok(match (address, name.as_str()) {
                 (1, "alias") => {
@@ -185,7 +185,7 @@ fn soft_link_cycles_stop_after_a_bounded_number_of_lookups(#[case] target: &str)
         0,
         0,
         &ObjectPathBuf::root(),
-        &ObjectPath::parse("loop"),
+        &ObjectPath::parse("loop").unwrap(),
         |_, _| {
             reads += 1;
             Ok(ChildLookup::Found(ChildTarget::Soft(
@@ -214,7 +214,7 @@ fn structure_errors_preserve_their_format_variant() {
         0,
         0,
         &ObjectPathBuf::root(),
-        &ObjectPath::parse("alias"),
+        &ObjectPath::parse("alias").unwrap(),
         |_, name| {
             if name.as_str() == "alias" {
                 Ok(ChildLookup::Found(ChildTarget::Soft(
@@ -474,20 +474,28 @@ fn scanning_compact_links_distinguishes_hard_soft_and_absent_names() {
     ]);
 
     assert_eq!(
-        resolve::scan_compact_links(&header, OffsetWidth::Eight, LinkName::new("data").unwrap())
-            .unwrap(),
-        Some(NamedLinkTarget::Hard(RelativeAddress::new(0x4000)))
-    );
-    assert_eq!(
-        resolve::scan_compact_links(&header, OffsetWidth::Eight, LinkName::new("soft").unwrap())
-            .unwrap(),
-        Some(NamedLinkTarget::Soft(String::from("/abc")))
+        resolve::scan_compact_links(
+            &header,
+            OffsetWidth::Eight,
+            PathComponent::new("data").unwrap()
+        )
+        .unwrap(),
+        Some(resolve::NamedLinkTarget::Hard(RelativeAddress::new(0x4000)))
     );
     assert_eq!(
         resolve::scan_compact_links(
             &header,
             OffsetWidth::Eight,
-            LinkName::new("absent").unwrap()
+            PathComponent::new("soft").unwrap()
+        )
+        .unwrap(),
+        Some(resolve::NamedLinkTarget::Soft(String::from("/abc")))
+    );
+    assert_eq!(
+        resolve::scan_compact_links(
+            &header,
+            OffsetWidth::Eight,
+            PathComponent::new("absent").unwrap()
         )
         .unwrap(),
         None
@@ -508,7 +516,7 @@ fn path_not_found_v2() {
         AccessMode::ReadOnly,
         &sb,
         test_widths(&sb),
-        &ObjectPath::parse("nonexistent"),
+        &ObjectPath::parse("nonexistent").unwrap(),
     )
     .unwrap_err();
     let ResolveError::Format(FormatError::PathNotFound(path)) = err else {
@@ -578,7 +586,7 @@ fn dense_group_lookup_and_listing_use_the_captured_frame(
             &header,
             widths,
             None,
-            LinkName::new(name).unwrap(),
+            PathComponent::new(name).unwrap(),
         )
     } else {
         resolve::find_noncompact_link(
@@ -586,13 +594,13 @@ fn dense_group_lookup_and_listing_use_the_captured_frame(
             AccessMode::ReadOnly,
             &header,
             None,
-            LinkName::new(name).unwrap(),
+            PathComponent::new(name).unwrap(),
         )
     }
     .unwrap();
     assert_eq!(
         target,
-        Some(NamedLinkTarget::Hard(
+        Some(resolve::NamedLinkTarget::Hard(
             entries
                 .iter()
                 .find(|entry| entry.name == name)
@@ -761,7 +769,7 @@ fn dense_link_lookup_rejects_a_missing_name_index(
     let mut physical = vec![0; base.to_usize().unwrap()];
     physical.extend_from_slice(&image);
     let view = PhysicalView::with_format(physical.as_slice(), ImageFormat::new(widths, addresses));
-    let name = LinkName::new("dataset_000").unwrap();
+    let name = PathComponent::new("dataset_000").unwrap();
     let error = if resident {
         resolve::find_noncompact_link_from_bytes(
             PhysicalBytes::new(&physical, addresses),

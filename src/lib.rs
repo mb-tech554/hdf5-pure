@@ -627,13 +627,17 @@ pub use hdf5_pure_core::SuperblockVersion;
 
 #[doc(inline)]
 pub use hdf5_pure_core::Hyperslab;
+#[doc(inline)]
+pub use hdf5_pure_core::{
+    ExternalLink, Link, LinkName, LinkOrder, LinkTarget, SoftLink, UserDefinedLink, UserLinkKind,
+};
 #[cfg(feature = "std")]
 #[doc(inline)]
 pub use hdf5_pure_engine::is_hdf5;
 #[doc(inline)]
 pub use hdf5_pure_engine::{
-    Attribute, Dataset, DatasetAccessProperties, File, FileAccessProperties, Group, Link, LinkKind,
-    Object, StagedGroup, is_hdf5_bytes,
+    Attribute, Dataset, DatasetAccessProperties, File, FileAccessProperties, Group, Object,
+    StagedGroup, is_hdf5_bytes,
 };
 
 #[doc(inline)]

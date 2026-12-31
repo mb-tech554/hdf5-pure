@@ -1,4 +1,7 @@
-use hdf5_pure::{Datatype, Error, File, FormatError, LinkKind, RepackOptions};
+use hdf5_pure::{
+    Datatype, Error, ExternalLink, File, FormatError, LinkTarget, RepackOptions, SoftLink,
+    UserLinkKind,
+};
 use rstest::rstest;
 use test_util::btree::v2 as btree_v2;
 use test_util::bytes;
@@ -93,52 +96,57 @@ fn group_listings_skip_soft_and_external_links(
 #[rstest]
 #[case::soft(
     SymbolicLink::soft("extra", "../missing").build(),
-    LinkKind::Soft { target_path: "../missing".into() },
+    LinkTarget::Soft(SoftLink::new("../missing").unwrap()),
 )]
 #[case::external(
     SymbolicLink::external("extra", "other.h5", "/ds").build(),
-    LinkKind::External { filename: "other.h5".into(), object_path: "/ds".into() },
+    LinkTarget::External(ExternalLink::new("other.h5", "/ds").unwrap()),
 )]
 #[case::user_defined_minimum(
     UserDefinedLink::new(b"extra", 65, b"").unwrap().build(),
-    LinkKind::UserDefined { class: 65 },
+    user_defined_target(65, b""),
 )]
 #[case::user_defined_maximum(
     UserDefinedLink::new(b"extra", 255, b"\x00\xff").unwrap().build(),
-    LinkKind::UserDefined { class: 255 },
+    user_defined_target(255, b"\x00\xff"),
 )]
 fn links_report_every_kind_beside_hard_links(
     #[case] link: Vec<u8>,
-    #[case] expected: LinkKind,
+    #[case] expected: LinkTarget,
     #[values(false, true)] dense: bool,
     #[values(ReadBackend::Bytes, ReadBackend::Streaming)] backend: ReadBackend,
 ) {
     let image = build_group_with_extra_link("extra", &link, dense);
     let file = backend.open_image(image).unwrap();
 
-    let mut links: Vec<(String, LinkKind)> = file
+    let mut links: Vec<(String, LinkTarget)> = file
         .root()
         .links()
         .unwrap()
         .iter()
-        .map(|link| (link.name().to_owned(), link.kind().clone()))
+        .map(|link| {
+            (
+                link.name().as_str().unwrap().to_owned(),
+                link.target().clone(),
+            )
+        })
         .collect();
     links.sort_by(|(left, _), (right, _)| left.cmp(right));
 
     assert_eq!(
         links,
         [
-            ("ds".to_owned(), LinkKind::Hard),
-            ("dt".to_owned(), LinkKind::Hard),
+            ("ds".to_owned(), LinkTarget::Hard),
+            ("dt".to_owned(), LinkTarget::Hard),
             ("extra".to_owned(), expected),
-            ("sub".to_owned(), LinkKind::Hard),
+            ("sub".to_owned(), LinkTarget::Hard),
         ]
     );
     file.close().unwrap();
 }
 
 #[rstest]
-fn links_reject_a_soft_target_that_is_not_utf8(
+fn links_keep_a_soft_target_that_is_not_utf8(
     #[values(false, true)] dense: bool,
     #[values(ReadBackend::Bytes, ReadBackend::Streaming)] backend: ReadBackend,
 ) {
@@ -147,15 +155,22 @@ fn links_reject_a_soft_target_that_is_not_utf8(
     let image = build_group_with_extra_link("bad", &link, dense);
     let file = backend.open_image(image).unwrap();
 
-    let err = file.root().links().unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::Format(FormatError::InvalidSoftLinkEncoding { .. })
-        ),
-        "{err:?}"
-    );
+    let links = file.root().links().unwrap();
+    let bad = links
+        .iter()
+        .find(|link| link.name().as_bytes() == b"bad")
+        .unwrap();
+    let LinkTarget::Soft(target) = bad.target() else {
+        panic!("{bad:?}");
+    };
+    assert_eq!(target.as_bytes(), b"/\xff");
+    target.as_str().unwrap_err();
     file.close().unwrap();
+}
+
+fn user_defined_target(kind: u8, bytes: &[u8]) -> LinkTarget {
+    let kind = UserLinkKind::new(kind).unwrap();
+    LinkTarget::UserDefined(hdf5_pure::UserDefinedLink::new(kind, bytes).unwrap())
 }
 
 #[rstest]
